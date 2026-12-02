@@ -100,6 +100,9 @@
       .image-preview [hidden] { display: none; }
       .load-more { display: block; margin: 18px auto 0; }
       .load-status { color: var(--reader-muted); font-size: 12px; text-align: center; margin-top: 8px; }
+      .reply-load-status { display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+        padding: 0 10px 10px; color: var(--reader-muted); font-size: 12px; }
+      .reply-load-status span { flex: 1; min-width: 120px; }
       button:disabled { opacity: .65; cursor: wait; }
       @media (max-width: 480px) { .thread { padding: 18px 12px 40px; }
         .request { margin-left: 28px; } .response { grid-template-columns: 20px minmax(0, 1fr); gap: 8px; }
@@ -137,6 +140,12 @@
     loadMore.title = '滚动原网页以触发后续内容加载；网页提供加载按钮时可在正文中操作';
     const loadStatus = make('div', 'load-status', '', message);
     loadStatus.setAttribute('role', 'status');
+    loadStatus.hidden = true;
+    const cancelLoad = make('button', 'cancel-load', '停止', toolbar);
+    cancelLoad.type = 'button';
+    cancelLoad.setAttribute('aria-label', '停止等待');
+    cancelLoad.title = '停止等待此楼层恢复或加载';
+    cancelLoad.hidden = true;
     const source = make('div', 'source', '', message);
     const pageStyle = document.createElement('style');
     pageStyle.textContent = `
@@ -461,6 +470,7 @@
     };
     state.dispose = () => {
       state.disposed = true;
+      state.releaseRestoration();
       state.closeImagePreview();
       state.cancel();
       clearTimeout(state.updateTimer);
@@ -471,7 +481,12 @@
       state.loadTimer = null;
       state.loading = false;
       state.loadStarted = 0;
+      state.loadOwner = state.loadSnapshot = state.replyProgress = null;
+      state.lateReply = null;
+      state.replyWatchUntil = 0;
       state.observer.disconnect();
+      state.replyFeedback = null;
+      state.mergeIterator = null;
       state.cursor = state.fragment = state.root = state.parent = null;
       state.liveRoot = state.scrollTarget = null;
       state.buildScrollTarget = state.firstPost = null;
@@ -483,6 +498,7 @@
       state.stack = [];
       state.actions.clear();
       state.cards.clear();
+      replyGroupIds.clear();
       state.entries.clear();
       state.anchorTargets.clear();
       state.tiebaRoot = null;
@@ -513,10 +529,27 @@
     const posts = '.l_post, .plhin, [data-post-id], article.comment, .comment-item, .post-item, .postItem, .thread-post, .pb-comment-item, '
       + tiebaOp + ', .thread-card-wrapper, .top-thread-card-item, .j_thread_list[data-tid]';
     const replyGroups = '.j_lzl_container, .lzl_container, .reply-list, .replies, [data-replies], .sub-reply-list, .sub-comment-list, .lzl-wrapper';
+    let replyGroupIds = new Map();
+    const replyGroupKey = node => {
+      // Reuse IDs only for reply cards, within this page context. Actions still
+      // use nodeKey so a rebuilt control always targets its current source node.
+      // ID counts come from the existing bounded analysis, with no extra DOM scan.
+      if (node.id && replyGroupIds.get(node.id) === 1 && node.matches(replyGroups)
+          && !(state.tiebaRoot && node.matches('.lzl-wrapper'))) {
+        return 'replies:id:' + JSON.stringify([state.context, node.id]);
+      }
+      return nodeKey(node);
+    };
     const replies = '.lzl_single_post, .reply-item, [data-comment-id], .pb-lzl-item';
     // Classic Tieba's data-author="0" belongs to the entire post body, not an author label.
     const authors = '.p_author_name, .lzl_p_p, .authi .xw1, [data-author]:not(.d_post_content_main), .comment-author, .reply-author, .head-name, .frs-author-name';
     const controls = 'a, button, [role="button"], .j_lzl_m_w, .j_lzl_link_unfold, .lzl_link_unfold, .show-more-lzl';
+    const replyPaneSelector = '[role="dialog"], [aria-modal="true"], .reply-dialog, .reply-modal, .van-popup, .el-dialog, .ant-modal';
+    const loginSelector = '#passport-login-pop-dialog, .passport-login-pop, .tang-pass-pop-login, '
+      + 'iframe[src*="passport.baidu.com"], iframe[src*="wappass.baidu.com"]';
+    const noticeSelector = loginSelector + ', [role="alert"], .el-message, .ant-message-notice, .van-toast, .t-toast, .tb-toast';
+    const authenticationPane = node => node.matches(loginSelector)
+      || Boolean(node.querySelector(loginSelector + ', input[type="password"]'));
     const floorNumber = value => {
       const text = String(value ?? '').trim();
       return /^\d{1,9}$/.test(text) && Number(text) > 0 ? String(Number(text)) : '';
@@ -579,14 +612,14 @@
       const hint = action && !action.closest(replies) && (!actionGroup || actionGroup === node)
         ? replyLabelCount(action.textContent, action) : null;
       const previous = state.renderedContext === state.context
-        ? replyNumber(state.cards.get(nodeKey(node))?.dataset.replyTotal) : null;
+        ? replyNumber(state.cards.get(replyGroupKey(node))?.dataset.replyTotal) : null;
       replyTotals.set(details, {declared, hint, previous});
     };
     const finishReplyCounts = fragment => {
       for (const details of fragment.querySelectorAll('.replies-card')) {
         const loaded = Number(details.dataset.replyCount || 0);
         const info = replyTotals.get(details);
-        let total = info?.declared ?? null;
+        let total = info?.declared ?? (info ? null : replyNumber(details.dataset.replyTotal));
         if (total === null) {
           let hint = info?.hint;
           for (const button of details.querySelectorAll('button[data-reader-action]')) {
@@ -594,7 +627,8 @@
             const count = replyLabelCount(button.textContent, state.buildActions.get(button.dataset.readerAction));
             if (count) { hint = count; break; }
           }
-          total = hint ? hint.total ?? loaded + hint.remaining : info?.previous ?? null;
+          const sourceLoaded = Number(details.dataset.replySourceCount ?? loaded);
+          total = hint ? hint.total ?? sourceLoaded + hint.remaining : info?.previous ?? null;
         }
         if (total !== null) details.dataset.replyTotal = Math.max(total, loaded);
         details.querySelector('summary').textContent = total === null
@@ -619,9 +653,18 @@
       return label.length < 60 && /^(?:(?:展开|查看|显示|加载|更多).*(?:回复|评论)|还有\s*\d+\s*条回复.*(?:查看|展开)|(?:加载|显示|查看更多|展开更多)(?:更多)?(?:内容|评论|回复)?[.…\s]*)$/.test(label)
         && !/(?:发表|发送|提交|删除|点赞|举报)/.test(label);
     };
-    const registerAction = node => {
+    const registerAction = (node, copy) => {
       const id = nodeKey(node);
       state.buildActions.set(id, node);
+      if (state.tiebaRoot && !state.tiebaClassic && node.matches('.show-more-lzl') && !node.closest('form')) {
+        const owner = node.closest('.pb-comment-item[data-id]');
+        const slot = owner?.closest('.virtual-list-item[data-key]');
+        const post = owner?.getAttribute('data-id'), key = slot?.getAttribute('data-key');
+        if (post && key && post.length <= 128 && key.length <= 128) {
+          copy.dataset.readerRestore = JSON.stringify({post, key});
+          state.characters += copy.dataset.readerRestore.length;
+        }
+      }
       return id;
     };
     const isPageAction = node => {
@@ -646,46 +689,451 @@
       }
       return null;
     };
-    state.invoke = id => {
+    state.invoke = (id, control) => {
       const node = state.actions.get(id);
-      if (!node?.isConnected || !isReadAction(node)) return;
-      if (isReplyClose(node)) state.activeReplyOwner = null;
-      else if (node.matches('.j_lzl_m') || /回复|评论/.test(node.textContent)) {
-        state.activeReplyOwner = inferredPost(node) || node.closest(posts);
-        state.beginLoad('reply');
+      if (!node?.isConnected || !isReadAction(node)) {
+        if (control?.dataset.readerRestore && !state.loading) {
+          state.restoreReply(control);
+          return;
+        }
+        state.setLoadStatus('原网页已暂时卸载此入口，已加载的回复仍可展开；请切回原网页继续操作。', true);
+        return;
+      }
+      if (isReplyClose(node)) {
+        state.activeReplyOwner = null;
+        state.replyWatchUntil = 0;
+        state.lateReply = null;
+        if (state.loading) state.finishLoad('已关闭回复。', false, false);
+      }
+      else if (state.loading) return;
+      else if (node.matches('.j_lzl_m') || /回复|评论/.test(node.textContent) || node.closest(replyGroups)) {
+        const owner = inferredPost(node) || node.closest(posts);
+        const sourceGroup = node.closest(replyGroups);
+        const groupKey = control?.closest('.replies-card')?.dataset.readerKey || (sourceGroup && replyGroupKey(sourceGroup));
+        // Generic reply lists need their own identity; an earlier floor must not
+        // capture their request. Reply pagers also belong to this loading flow.
+        state.activeReplyOwner = owner || (groupKey ? null : state.activeReplyOwner);
+        if (!state.beginLoad('reply', owner ? nodeKey(owner) : groupKey)) return;
       }
       if (/只看楼主|正序|倒序|排序/.test(node.textContent)) {
         state.resetScrollAfterLoad = true;
         state.clearEntries = true;
       }
-      node.click();
+      state.clickReply(node);
       state.requestRefresh();
     };
-    state.finishLoad = text => {
+    const replySnapshot = owner => {
+      const scope = owner ? state.cards.get(owner) : content;
+      const replies = [...scope?.querySelectorAll('.reply-bubble') || []];
+      return {
+        present: Boolean(scope), count: replies.length,
+        retainReplies: Boolean(scope?.matches('.replies-card[data-retain-replies="true"]')
+          || scope?.querySelector('.replies-card[data-retain-replies="true"]')),
+        content: JSON.stringify(replies.map(reply => [reply.dataset.readerReplyId || null, replyTextIdentity(reply)])),
+        controls: new Set([...scope?.querySelectorAll('.replies-card button[data-reader-action]') || []]
+          .filter(button => {
+            const node = state.actions.get(button.dataset.readerAction);
+            return node && !isReplyClose(node);
+          })
+          .map(button => button.textContent))
+      };
+    };
+    const replyUpdated = (current, previous, allowControls) => current.present && (
+      // Clearing the previous page is only a transition. Replacement pages may
+      // contain fewer replies; retained histories must keep their earlier items.
+      (current.count > 0 && (!previous.retainReplies || current.count >= previous.count)
+        && current.content !== previous.content)
+      // Classic Tieba can reveal a pager without adding replies. Do not accept
+      // pager changes while the previous replies are being removed, though.
+      || (allowControls && current.count >= previous.count
+        && [...current.controls].some(label => !previous.controls.has(label)))
+    );
+    state.setLoadStatus = (text, abnormal = false) => {
+      loadStatus.textContent = text;
+      loadStatus.hidden = !abnormal;
+      state.loadAbnormal = abnormal;
+    };
+    state.updateReplyStatus = () => {
+      content.querySelectorAll('.reply-load-status').forEach(element => element.remove());
+      const feedback = state.replyFeedback;
+      if (feedback && state.loadKind === 'reply') {
+        feedback.message = loadStatus.textContent;
+        feedback.abnormal = state.loadAbnormal;
+      }
+      if (!feedback?.abnormal) return;
+      const scope = state.cards.get(feedback.owner);
+      const group = scope?.matches('.replies-card') ? scope : scope?.querySelector('.replies-card');
+      if (!group || !content.contains(group)) return;
+      const panel = make('div', 'reply-load-status', '', group);
+      const label = make('span', '', feedback.message, panel);
+      label.setAttribute('role', 'status');
+    };
+    state.updateActionButtons = () => {
+      for (const button of content.querySelectorAll('[data-reader-action]')) {
+        const node = state.actions.get(button.dataset.readerAction);
+        const available = Boolean(node?.isConnected);
+        const recoverable = Boolean(button.dataset.readerRestore && state.tiebaRoot && !state.tiebaClassic);
+        const busy = state.loading && (!available || !isReplyClose(node));
+        if (button.tagName === 'BUTTON') button.disabled = (!available && !recoverable) || busy;
+        if (busy) button.setAttribute('aria-busy', 'true');
+        else button.removeAttribute('aria-busy');
+        if (busy) button.title = '正在等待原网页加载，请稍候。';
+        else if (!available) button.title = recoverable ? '点击恢复原网页中的此楼层，然后加载更多回复。'
+          : '此楼层已被原网页暂时卸载；已加载的回复仍可展开查看。';
+        else button.removeAttribute('title');
+      }
+      state.updateReplyStatus();
+    };
+    state.finishLoad = (text, keepWatching = false, abnormal = true) => {
+      if (state.loadKind === 'reply') {
+        // Keep only sanitized data for one timed-out reply. The request no longer
+        // locks controls, but a later commit can still clear its own stale error.
+        state.lateReply = keepWatching && abnormal && state.loading && state.loadOwner && state.loadSnapshot
+          ? {context: state.context, owner: state.loadOwner, snapshot: state.loadSnapshot, feedback: state.replyFeedback,
+            allowControls: !state.restoring && !state.replyProgress} : null;
+      }
       clearTimeout(state.loadTimer);
       state.loadTimer = null;
       state.loading = false;
+      state.loadStarted = 0;
+      state.loadOwner = state.loadSnapshot = state.replyProgress = null;
+      state.releaseRestoration();
+      if (!keepWatching) state.replyWatchUntil = 0;
       loadMore.disabled = false;
       loadMore.removeAttribute('aria-busy');
       loadMore.textContent = state.pageAction?.kind === 'next' ? '下一页' : '尝试加载更多';
-      loadStatus.textContent = text;
+      state.setLoadStatus(text, abnormal);
+      state.updateActionButtons();
     };
-    state.beginLoad = (kind = 'page') => {
+    state.beginLoad = (kind = 'page', owner = null) => {
       if (state.loading) return false;
       state.loading = true;
+      state.loadKind = kind;
       state.loadStarted = Date.now();
+      state.replyProgress = null;
+      state.loadOwner = owner || (kind === 'reply' && state.activeReplyOwner ? nodeKey(state.activeReplyOwner) : null);
+      if (kind === 'reply') {
+        state.lateReply = null;
+        state.replyFeedback = {owner: state.loadOwner};
+      }
+      state.loadSnapshot = kind === 'reply' ? replySnapshot(state.loadOwner) : null;
+      if (kind === 'reply') state.replyWatchUntil = state.loadStarted + 15000;
+      // Upgrade a pending background refresh to the shorter interaction debounce.
+      clearTimeout(state.updateTimer);
+      state.updateTimer = null;
       loadMore.disabled = true;
       loadMore.setAttribute('aria-busy', 'true');
       loadMore.textContent = '正在加载…';
-      loadStatus.textContent = kind === 'reply' ? '正在展开原网页回复…' : '正在请求原网页加载后续内容…';
+      state.setLoadStatus(kind === 'reply' ? '正在展开原网页回复…' : '正在请求原网页加载后续内容…');
       state.loadTimer = setTimeout(() => state.finishLoad(kind === 'reply'
-        ? '暂未展开新回复；可能需要切回原网页登录或继续操作。'
-        : '未加载到新内容；可能已到底，或需要切回原网页继续操作。'), 2500);
+        ? '暂未收到新回复；可重试，若仍无响应，请关闭阅读模式检查登录、验证或网络提示。'
+        : '未加载到新内容；可重试，可能已到底，或需要切回原网页检查登录和网络。', true), kind === 'reply' ? 10000 : 2500);
+      state.updateActionButtons();
       return true;
     };
+    state.clickReply = action => {
+      if (state.loading && state.loadKind === 'reply' && state.tiebaRoot && !state.tiebaClassic
+          && action.matches('.show-more-lzl')) {
+        const owner = action.closest('.pb-comment-item[data-id]');
+        if (!owner || nodeKey(owner) !== state.loadOwner) return;
+        const progress = state.replyProgress || {attempts: 0, deadline: Date.now() + 30000};
+        if (progress.attempts >= 8 || Date.now() >= progress.deadline) {
+          state.finishLoad('原网页仍在返回已加载的回复，已停止自动续载；请切回原网页继续查看。');
+          return;
+        }
+        progress.count = owner.querySelectorAll('.pb-lzl-item').length;
+        progress.attempts++;
+        state.replyProgress = progress;
+        clearTimeout(state.loadTimer);
+        state.loadTimer = setTimeout(() => state.finishLoad('暂未收到新回复；可重试，若仍无响应，请关闭阅读模式检查登录、验证或网络提示。', true),
+          Math.min(10000, progress.deadline - Date.now()));
+      }
+      action.click();
+    };
+    state.continueReplies = () => {
+      if (!state.replyProgress || !state.loading || state.loadKind !== 'reply') return;
+      const owner = state.activeReplyOwner;
+      if (!owner?.isConnected || nodeKey(owner) !== state.loadOwner) return;
+      const count = owner.querySelectorAll('.pb-lzl-item').length;
+      // Remounting Tieba's component resets its private cursor to 4, but its parent
+      // keeps the fetched replies. Only another completed source batch permits a retry.
+      // Do not use label changes or timers: they can mean loading, login or an error.
+      if (count <= state.replyProgress.count) return;
+      const action = owner.querySelector('.lzl-wrapper > .show-more-lzl');
+      if (!action) {
+        state.finishLoad('原网页已不再提供更多回复，已加载的内容仍可阅读。', false, false);
+        return;
+      }
+      if (!action?.isConnected || !isReadAction(action) || action.hidden || !action.getClientRects().length
+          || getComputedStyle(action).visibility === 'hidden' || state.actions.get(nodeKey(action)) !== action) return;
+      state.setLoadStatus('正在恢复此楼层的回复进度…');
+      state.clickReply(action);
+      state.requestRefresh();
+    };
+    state.releaseRestoration = () => {
+      const restore = state.restoring;
+      state.restoring = null;
+      cancelLoad.hidden = true;
+      if (restore) {
+        cancelAnimationFrame(restore.frame);
+        clearTimeout(restore.timer);
+        restore.scheduled = false;
+        restore.frame = restore.timer = null;
+        (restore.target || window).removeEventListener('scroll', restore.onScroll);
+        for (const style of restore.styles || []) {
+          if (restore.surface.style.getPropertyValue(style.name) !== style.applied
+              || restore.surface.style.getPropertyPriority(style.name) !== 'important') continue;
+          if (style.value) restore.surface.style.setProperty(style.name, style.value, style.priority);
+          else restore.surface.style.removeProperty(style.name);
+        }
+      }
+      if (!restore || restore.url !== location.href) return;
+      if (restore.target?.isConnected) restore.target.scrollTo({top: restore.top, behavior: 'instant'});
+      else if (!restore.target) window.scrollTo({top: restore.top, behavior: 'instant'});
+    };
+    state.queueRestoration = () => {
+      const restore = state.restoring;
+      if (!restore || restore.scheduled || state.disposed || document.hidden) return;
+      restore.scheduled = true;
+      const align = () => {
+        if (!restore.scheduled || state.restoring !== restore) return;
+        restore.scheduled = false;
+        cancelAnimationFrame(restore.frame);
+        clearTimeout(restore.timer);
+        restore.frame = restore.timer = null;
+        if (state.disposed || document.hidden || restore.url !== location.href || restore.context !== state.context
+            || (restore.target && !restore.target.isConnected)) {
+          state.finishLoad('已停止恢复楼层；页面已切换或暂停。', false, false);
+          return;
+        }
+        const slot = state.tiebaRoot?.querySelector('.virtual-list-item[data-key="' + CSS.escape(restore.key) + '"]');
+        if (!slot) return;
+        const rect = slot.getBoundingClientRect();
+        const start = restore.target ? restore.target.getBoundingClientRect().top + restore.target.clientTop : 0;
+        const height = restore.target ? restore.target.clientHeight : innerHeight;
+        // Large floors may span the whole viewport. Keep any substantial overlap,
+        // rather than continually chasing a reply button far down inside that floor.
+        if (rect.bottom > start + Math.min(32, height * .1) && rect.top < start + height * .8) return;
+        const from = restore.target ? restore.target.scrollTop : scrollY;
+        const top = Math.max(0, from + rect.top - start - height * .2);
+        if (Math.abs(top - from) < 1) return;
+        if (restore.corrections >= 6) {
+          state.finishLoad('原网页持续改变滚动位置，已停止恢复此楼层；已缓存的回复仍可阅读。');
+          return;
+        }
+        restore.corrections++;
+        if (restore.target) restore.target.scrollTo({top, behavior: 'instant'});
+        else window.scrollTo({top, behavior: 'instant'});
+        state.tryRestoreReply();
+        state.requestRefresh();
+      };
+      // One task per source event, never a polling loop. The fallback also runs when
+      // JCEF stops painting the covered source page and requestAnimationFrame stalls.
+      restore.frame = requestAnimationFrame(align);
+      restore.timer = setTimeout(align, 100);
+    };
+    state.tryRestoreReply = () => {
+      const restore = state.restoring;
+      if (!restore || restore.phase !== 'waiting') return;
+      if (state.disposed || document.hidden || restore.url !== location.href || restore.context !== state.context) {
+        state.finishLoad('已停止恢复楼层；页面已切换或暂停。', false, false);
+        return;
+      }
+      const owner = state.tiebaRoot?.querySelector('.pb-comment-item[data-id="' + CSS.escape(restore.post) + '"]');
+      const action = owner?.querySelector('.lzl-wrapper > .show-more-lzl');
+      if (!action?.isConnected || !isReadAction(action) || action.closest('form') || action.hidden
+          || !action.getClientRects().length || getComputedStyle(action).visibility === 'hidden') return;
+      // Wait for the reader to merge the newly mounted preview first. Otherwise its reset
+      // count/timestamps could be mistaken for the response to the click we are about to send.
+      if (state.actions.get(nodeKey(action)) !== action) {
+        state.requestRefresh();
+        return;
+      }
+      // Mark before clicking: Vue may synchronously replace this node and queue another observation.
+      restore.phase = 'loading';
+      state.activeReplyOwner = owner;
+      state.loadSnapshot = replySnapshot(state.loadOwner);
+      state.setLoadStatus('已恢复楼层，正在加载更多回复…');
+      state.updateReplyStatus();
+      state.clickReply(action);
+      state.requestRefresh();
+    };
+    state.restoreReply = control => {
+      if (state.loading || state.disposed || document.hidden || !state.tiebaRoot || state.tiebaClassic) return;
+      let identity;
+      try { identity = JSON.parse(control.dataset.readerRestore); } catch (_) { return; }
+      if (typeof identity.post !== 'string' || typeof identity.key !== 'string'
+          || identity.post.length > 128 || identity.key.length > 128) return;
+      const slot = state.tiebaRoot.querySelector('.virtual-list-item[data-key="' + CSS.escape(identity.key) + '"]');
+      if (!slot) {
+        state.setLoadStatus('原网页没有保留此楼层的占位，无法恢复；已缓存的回复仍可阅读，请切回原网页继续操作。', true);
+        state.replyFeedback = {owner: 'post:' + identity.post, message: loadStatus.textContent, abnormal: true};
+        state.updateReplyStatus();
+        return;
+      }
+      let virtualList;
+      try {
+        const component = slot.parentElement.__vue__;
+        if (component?.$options?.name === 'VirtualList') virtualList = component;
+      } catch (_) { /* The site's framework state is optional. */ }
+      let nativeTarget;
+      try {
+        const scrollDom = virtualList?.$props?.scrollDom;
+        nativeTarget = scrollDom?.value || scrollDom;
+      } catch (_) { /* Fall back to the DOM's scrolling ancestor. */ }
+      let target = nativeTarget instanceof Element && nativeTarget.isConnected && nativeTarget.contains(slot)
+        ? nativeTarget : state.scrollTarget;
+      if (!target?.contains(slot)) {
+        target = null;
+        for (let element = slot.parentElement, depth = 0; element && element !== document.body && depth < 64;
+            element = element.parentElement, depth++) {
+          if (/auto|scroll/.test(getComputedStyle(element).overflowY) && element.scrollHeight > element.clientHeight + 1) {
+            target = element;
+            break;
+          }
+        }
+      }
+      if (!state.beginLoad('reply', 'post:' + identity.post)) return;
+      const surface = target || document.scrollingElement;
+      const restore = state.restoring = {...identity, target, surface, top: target ? target.scrollTop : window.scrollY,
+        url: location.href, context: state.context, phase: 'waiting', corrections: 0, styles: []};
+      // Chromium's scroll anchor and site scroll-cache updates can undo the initial
+      // seek while the virtual list unmounts/mounts nearby floors. Isolate this seek.
+      for (const [name, applied] of [['overflow-anchor', 'none'], ['scroll-behavior', 'auto']]) {
+        if (!surface) break;
+        restore.styles.push({name, applied, value: surface.style.getPropertyValue(name),
+          priority: surface.style.getPropertyPriority(name)});
+        surface.style.setProperty(name, applied, 'important');
+      }
+      restore.onScroll = state.queueRestoration;
+      (target || window).addEventListener('scroll', restore.onScroll, {passive: true});
+      cancelLoad.hidden = false;
+      state.setLoadStatus('正在恢复此楼层，完成后加载更多回复…');
+      state.updateReplyStatus();
+      clearTimeout(state.loadTimer);
+      state.loadTimer = setTimeout(() => state.finishLoad('恢复楼层超时；已缓存的回复仍可阅读，可重试或切回原网页。'), 8000);
+      if (target && !state.scrollPositions.has(target)) state.scrollPositions.set(target, target.scrollTop);
+      const top = slot.getBoundingClientRect().top - (target ? target.getBoundingClientRect().top : 0)
+        + state.restoring.top - (target ? target.clientHeight : innerHeight) * .2;
+      if (target) target.scrollTo({top: Math.max(0, top), behavior: 'instant'});
+      else window.scrollTo({top: Math.max(0, top), behavior: 'instant'});
+      // The site mounts floors with IntersectionObserver, not its scroll listener.
+      // If an async patch removed an already intersecting floor, another scroll event
+      // alone cannot produce a new intersection entry. Reobserve just this one slot.
+      try {
+        const observer = virtualList?.observer;
+        if (observer instanceof IntersectionObserver) {
+          observer.unobserve(slot);
+          observer.observe(slot);
+        }
+      } catch (_) { /* Ordinary intersection changes can still restore the floor. */ }
+      (target || document).dispatchEvent(new Event('scroll', {bubbles: !target}));
+      state.tryRestoreReply();
+      state.queueRestoration();
+      state.requestRefresh();
+    };
+    const replyTextIdentity = reply => {
+      // Some saved/current pages omit IDs. Match repeated equal replies by occurrence, not
+      // a Set, and ignore relative timestamps which change when the source is recreated.
+      const texts = [], walker = document.createTreeWalker(reply, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (!node.parentElement.closest('.post-meta')) texts.push(node.nodeValue);
+      }
+      return JSON.stringify([texts.join('').replace(/\s+/g, ' ').trim(),
+        [...reply.querySelectorAll('[data-reader-image], a[href]')].map(node => node.dataset.readerImage || node.getAttribute('href'))]);
+    };
+    const replyIdentity = reply => reply.dataset.readerReplyId ? 'id:' + reply.dataset.readerReplyId : replyTextIdentity(reply);
+    function* mergeReplies() {
+      if (!state.tiebaRoot || state.tiebaClassic) return;
+      for (const post of state.fragment.querySelectorAll('.post-card')) {
+        yield;
+        for (const group of post.querySelectorAll('.replies-card[data-retain-replies]')) {
+          const seen = new Map();
+          group.dataset.replySourceCount = group.dataset.replyCount || '0';
+          for (const reply of group.querySelectorAll('.replies-body > .reply-bubble')) {
+            const id = reply.dataset.readerReplyId;
+            if (id) {
+              const duplicate = seen.get(id);
+              if (duplicate) {
+                duplicate.replaceWith(reply);
+                group.dataset.replyCount = Number(group.dataset.replyCount) - 1;
+              }
+              seen.set(id, reply);
+            }
+            yield;
+          }
+        }
+        const previous = !state.clearEntries && state.renderedContext === state.context
+          ? state.cards.get(post.dataset.readerKey) : null;
+        if (!previous) continue;
+        for (const cached of previous.querySelectorAll('.replies-card[data-retain-replies]')) {
+          const key = cached.dataset.readerKey;
+          let fresh = state.buildCards.get(key);
+          if (!fresh) {
+            // Vue can create the post before its preview replies. Keep sanitized history until
+            // that second render; never retain or reattach a source node/listener.
+            fresh = cached.cloneNode(false);
+            fresh.append(cached.querySelector('summary').cloneNode(true));
+            const oldBody = cached.querySelector('.replies-body');
+            const body = oldBody.cloneNode(false);
+            fresh.append(body);
+            for (const child of oldBody.childNodes) { body.append(child.cloneNode(true)); yield; }
+            post.querySelector('.post-body').append(fresh);
+            state.buildCards.set(key, fresh);
+            continue;
+          }
+          const body = fresh.querySelector('.replies-body');
+          const incoming = [...body.querySelectorAll(':scope > .reply-bubble')];
+          const retained = [...cached.querySelectorAll('.replies-body > .reply-bubble')];
+          const positions = new Map(), byText = new Map(), used = new Set();
+          for (let index = 0; index < retained.length; index++) {
+            const reply = retained[index];
+            const identity = replyIdentity(reply);
+            if (!positions.has(identity)) positions.set(identity, []);
+            positions.get(identity).push(index);
+            const text = replyTextIdentity(reply);
+            if (!byText.has(text)) byText.set(text, []);
+            byText.get(text).push(index);
+            yield;
+          }
+          const merged = retained.slice();
+          let matched = 0;
+          const take = (map, key) => {
+            const matches = map.get(key);
+            while (matches?.length && used.has(matches[0])) matches.shift();
+            return matches?.shift();
+          };
+          for (const reply of incoming) {
+            let index = take(positions, replyIdentity(reply));
+            // IDs may appear only after Vue hydrates. Bridge by text when either side has no ID;
+            // two distinct known IDs remain distinct even if their contents are identical.
+            if (index === undefined) index = take(reply.dataset.readerReplyId ? positions : byText, replyTextIdentity(reply));
+            if (index !== undefined) {
+              if (!reply.dataset.readerReplyId && retained[index].dataset.readerReplyId) {
+                reply.dataset.readerReplyId = retained[index].dataset.readerReplyId;
+              }
+              used.add(index); merged[index] = reply; matched++;
+            }
+            else merged.push(reply);
+            yield;
+          }
+          // The ordinary live snapshot already contains every cached reply: use it directly.
+          if (matched === retained.length) continue;
+          // Clone only missing history, in bounded batches, keeping old DOM intact until commit.
+          for (let index = 0; index < merged.length; index++) {
+            if (cached.contains(merged[index])) merged[index] = merged[index].cloneNode(true);
+            yield;
+          }
+          for (const reply of incoming) reply.remove();
+          const before = body.firstChild;
+          for (const reply of merged) { body.insertBefore(reply, before); yield; }
+          fresh.dataset.replyCount = merged.length;
+        }
+      }
+    }
     const card = (node, kind, label, parent, open) => {
       const details = make('details', kind, '', parent);
-      const id = nodeKey(node);
+      const id = kind === 'replies-card' ? replyGroupKey(node) : nodeKey(node);
       details.dataset.readerKey = id;
       details.open = state.opened.has(id) ? state.opened.get(id) : open;
       const summary = make('summary', '', label, details);
@@ -712,12 +1160,13 @@
         && !(state.tiebaRoot && node.matches('.image-text > #artplayer-app'))
         && !['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'FORM', 'IFRAME', 'SVG'].includes(node.tagName);
       if (descend) {
+        if (node.id && node.matches(replyGroups)) replyGroupIds.set(node.id, (replyGroupIds.get(node.id) || 0) + 1);
         if (node.hidden || node.getAttribute('aria-hidden') === 'true') descend = false;
         const kind = isPageAction(node);
         if (kind && !node.closest(posts) && state.pageCandidates.length < 256 && node.getClientRects().length
             && getComputedStyle(node).visibility !== 'hidden') state.pageCandidates.push({node, kind});
         if (state.activeReplyOwner && !state.buildReplyPane
-            && node.matches('[role="dialog"], [aria-modal="true"], .reply-dialog, .reply-modal, .van-popup, .el-dialog, .ant-modal')
+            && node.matches(replyPaneSelector) && !authenticationPane(node)
             && node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden') state.buildReplyPane = node;
         const scope = node.closest(replyGroups) || (state.buildReplyPane?.contains(node) ? state.buildReplyPane : null);
         if (scope && !scope.matches('.lzl-wrapper') && !(state.tiebaClassic && node.closest('.lzl_single_post'))
@@ -799,6 +1248,10 @@
     };
     state.step = () => {
       if (state.phase === 'analyze') { state.analyze(); return; }
+      if (state.phase === 'merge') {
+        if (state.mergeIterator.next().done) state.cursor = state.mergeIterator = null;
+        return;
+      }
       const node = state.cursor;
       let output = state.parent;
       let descend = false;
@@ -846,11 +1299,12 @@
             const owner = inferredPost(node) || node.closest(posts);
             const {details, summary} = card(node, 'replies-card', '楼中楼回复 · 展开查看', output,
               Boolean(owner && owner === state.activeReplyOwner));
+            if (state.tiebaRoot && node.matches('.lzl-wrapper')) details.dataset.retainReplies = 'true';
             const action = findReplyAction(node);
             prepareReplyTotal(node, details, action, replyMetadata);
             // Already loaded replies expand locally; loading more stays a separate explicit action.
             if (action && !node.matches('.lzl-wrapper')
-                && !(state.tiebaClassic && node.querySelector('.lzl_single_post'))) summary.dataset.readerAction = registerAction(action);
+                && !(state.tiebaClassic && node.querySelector('.lzl_single_post'))) summary.dataset.readerAction = registerAction(action, summary);
             output = make('div', 'replies-body', '', details);
             if (!visible) {
               make('small', '', '展开后尝试加载原网页回复。', output);
@@ -862,7 +1316,7 @@
             if (node.matches('.j_lzl_m')) button.textContent = '展开更多楼中楼回复';
             if (isReplyClose(node)) button.textContent = '关闭回复';
             button.type = 'button';
-            button.dataset.readerAction = registerAction(node);
+            button.dataset.readerAction = registerAction(node, button);
             descend = false;
           } else if (node.tagName === 'BUTTON') {
             descend = false;
@@ -906,6 +1360,16 @@
             }
             output = make('div', 'reply-bubble', '', output);
             if (state.tiebaRoot && node.matches('.pb-lzl-item')) {
+              let identity = node.getAttribute('data-comment-id') || node.getAttribute('data-id');
+              // Vue 2 does not always render the reply ID as an attribute. Read only the
+              // optional scalar prop; identity matching still works when no framework is present.
+              if (!identity) {
+                try { identity = node.__vue__?.$props?.commentData?.id; } catch (_) { /* Optional metadata. */ }
+              }
+              if (['string', 'number'].includes(typeof identity) && String(identity).length <= 128) {
+                output.dataset.readerReplyId = String(identity);
+                state.characters += String(identity).length;
+              }
               const author = node.querySelector('.head-name');
               if (author) make('div', 'reply-author', author.textContent.trim().slice(0, 60), output);
             }
@@ -963,7 +1427,8 @@
       state.cancel();
       if (state.disposed || document.hidden) return;
       const deadline = performance.now() + 4;
-      for (let steps = 0; steps < 256 && state.cursor && state.nodes < 20000 && state.characters < 120000; steps++) {
+      for (let steps = 0; steps < 256 && state.cursor
+          && (state.phase === 'merge' || (state.nodes < 20000 && state.characters < 120000)); steps++) {
         state.step();
         if (performance.now() >= deadline) break;
       }
@@ -977,12 +1442,19 @@
         state.parent = make('div', 'replies-body', '', details);
         state.stack = [];
       }
-      if (state.cursor && state.nodes < 20000 && state.characters < 120000) state.schedule();
+      if (state.phase === 'copy' && (!state.cursor || state.nodes >= 20000 || state.characters >= 120000)) {
+        state.extractionLimited = Boolean(state.cursor);
+        state.phase = 'merge';
+        state.mergeIterator = mergeReplies();
+        state.cursor = state.root || document.body;
+        state.stack = [];
+      }
+      if (state.cursor && (state.phase === 'merge' || (state.nodes < 20000 && state.characters < 120000))) state.schedule();
       else {
-        const limited = Boolean(state.cursor);
+        const limited = state.extractionLimited;
         finishReplyCounts(state.fragment);
-        const references = element => [...element.querySelectorAll('[data-reader-image], [data-reader-target]')]
-          .map(node => node.dataset.readerImage || node.dataset.readerTarget).join('\n');
+        const references = element => [...element.querySelectorAll('[data-reader-image], [data-reader-target], [data-reader-restore], [data-reader-reply-id]')]
+          .map(node => node.dataset.readerImage || node.dataset.readerTarget || node.dataset.readerRestore || node.dataset.readerReplyId).join('\n');
         const signature = state.fragment.textContent + references(state.fragment);
         const changed = state.signature !== signature;
         state.signature = signature;
@@ -994,6 +1466,9 @@
         const anchorId = anchor?.dataset.readerKey;
         const anchorTop = anchor?.getBoundingClientRect().top;
         const scrollTop = viewport.scrollTop;
+        // Local feedback is not source content. Exclude it from equality checks so
+        // unchanged cards keep their DOM, expanded state and cached size accounting.
+        content.querySelectorAll('.reply-load-status').forEach(element => element.remove());
         // Reuse unchanged floor cards, including their expanded reply subtree.
         for (const [id, copy] of state.buildCards) {
           const previous = state.cards.get(id);
@@ -1043,11 +1518,6 @@
           }
           state.buildCards = new Map([...content.querySelectorAll('[data-reader-key]')]
             .map(element => [element.dataset.readerKey, element]));
-          for (const button of content.querySelectorAll('[data-reader-action]')) {
-            const available = state.buildActions.get(button.dataset.readerAction)?.isConnected;
-            if (button.tagName === 'BUTTON') button.disabled = !available;
-            if (!available) button.title = '此楼层已被原网页暂时卸载；已加载的回复仍可展开查看。';
-          }
         }
         else content.replaceChildren(state.fragment);
         // Rebuild from committed/cached DOM: reconciliation can reuse older cards and discard copies.
@@ -1065,13 +1535,35 @@
         state.pageAction = state.buildPageAction;
         state.buildPageAction = null;
         state.buildPostBodies = null;
-        if (changed && state.loadStarted && Date.now() - state.loadStarted < 15000) {
-          state.finishLoad('已更新内容。');
-          state.loadStarted = 0;
+        state.updateActionButtons();
+        const replyAttempt = state.replyProgress?.attempts;
+        state.tryRestoreReply();
+        const snapshot = state.loading && state.loadKind === 'reply' ? replySnapshot(state.loadOwner) : null;
+        // Pending and timed-out requests use the same response checks so neither
+        // path can mistake a cleared reply list for a completed page request.
+        const loaded = snapshot ? replyUpdated(snapshot, state.loadSnapshot, !state.restoring && !state.replyProgress) : changed;
+        if (state.loading && loaded && state.restoring?.phase !== 'waiting') {
+          state.finishLoad('已更新内容。', false, false);
         }
+        // A native click can update the DOM synchronously. This commit still contains
+        // the pre-click preview; wait for its next extraction before checking progress.
+        else if (state.loading && replyAttempt === state.replyProgress?.attempts) state.continueReplies();
         else if (!state.loading) {
           loadMore.disabled = false;
           loadMore.textContent = state.pageAction?.kind === 'next' ? '下一页' : '尝试加载更多';
+        }
+        const late = state.lateReply;
+        if (late && late.context === state.context && late.feedback === state.replyFeedback) {
+          const current = replySnapshot(late.owner);
+          if (replyUpdated(current, late.snapshot, late.allowControls)) {
+            state.lateReply = null;
+            state.replyWatchUntil = 0;
+            late.feedback.abnormal = false;
+            late.feedback.message = '';
+            // A later page load can own the footer now; never clear its status or timer.
+            if (!state.loading && state.loadKind === 'reply') state.setLoadStatus('');
+            state.updateReplyStatus();
+          }
         }
         state.scrollTarget = state.buildScrollTarget;
         state.buildScrollTarget = null;
@@ -1103,10 +1595,13 @@
       state.updateTimer = setTimeout(() => {
         state.updateTimer = null;
         state.refresh();
-      }, Math.max(250, 750 - (Date.now() - state.lastRefresh)));
+      }, state.loading ? Math.max(80, 150 - (Date.now() - state.lastRefresh))
+        : Math.max(250, 750 - (Date.now() - state.lastRefresh)));
     };
     state.refresh = () => {
       state.cancel();
+      state.mergeIterator = null;
+      state.extractionLimited = false;
       clearTimeout(state.updateTimer);
       state.updateTimer = null;
       state.dirty = false;
@@ -1139,8 +1634,18 @@
       state.tiebaClassic = Boolean(state.tiebaRoot?.matches('.p_postlist, #thread_list'));
       const context = location.origin + location.pathname + '?' + new URL(location.href).searchParams.get('kw');
       if (state.context !== context) {
+        if (state.loading || state.restoring || state.loadTimer || state.lateReply) state.finishLoad('', false, false);
+        state.lateReply = null;
+        state.loadKind = null;
+        state.activeReplyOwner = state.replyPane = null;
+        state.replyWatchUntil = 0;
+        clearTimeout(state.sourceScrollTimer);
+        state.sourceScrollTimer = null;
         state.clearEntries = true;
         state.context = context;
+        state.replyFeedback = null;
+        state.setLoadStatus('');
+        state.updateReplyStatus();
       }
       const root = state.tiebaRoot || document.querySelector('main, [role="main"]') || firstPost?.parentElement
         || document.querySelector('article') || document.body;
@@ -1156,6 +1661,7 @@
       }
       state.buildActions = new Map();
       state.buildCards = new Map();
+      replyGroupIds = new Map();
       state.buildPostBodies = new Map();
       state.buildReplyPane = null;
       state.paneCopied = false;
@@ -1191,8 +1697,9 @@
         state.updateTimer = null;
         clearTimeout(state.sourceScrollTimer);
         state.sourceScrollTimer = null;
-        if (state.loading) state.finishLoad('已暂停加载，返回后可重试。');
+        if (state.loading) state.finishLoad('已暂停加载，返回后可重试。', false, false);
         if (state.cursor) {
+          state.mergeIterator = null;
           state.cursor = state.fragment = state.root = state.parent = null;
           state.buildCards = state.buildActions = state.buildScrollTarget = null;
           state.floorCounts = state.selectedRoot = state.buildPageAction = null;
@@ -1211,8 +1718,27 @@
       if (state.disposed) return;
       state.isolatePage();
       let inspected = 0;
+      let refreshNeeded = false;
+      let noticeBudget = 128;
+      const inspectNotice = node => {
+        if (!state.loading || node.nodeType !== Node.ELEMENT_NODE) return;
+        const walker = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT);
+        for (let element = node; element && noticeBudget-- > 0; element = walker.nextNode()) {
+          if (!element.matches(noticeSelector + ', ' + replyPaneSelector) || !element.getClientRects().length
+              || element.closest('[hidden], [aria-hidden="true"]') || getComputedStyle(element).visibility === 'hidden') continue;
+          const text = element.textContent.trim().replace(/\s+/g, ' ').slice(0, 160);
+          if (authenticationPane(element) || /(?:请先|需要|请您|请).{0,12}登录|登录后|人机验证|验证码|captcha/i.test(text)) {
+            state.finishLoad('原网页要求登录或验证，请关闭阅读模式完成后再展开回复。');
+            break;
+          }
+          if (element.matches(noticeSelector) && /(?:网络|请求|加载|服务器).{0,20}(?:失败|错误|异常|超时|繁忙)|network|error|failed/i.test(text)) {
+            state.finishLoad('原网页提示：' + text + '；请稍后重试，或关闭阅读模式检查。');
+            break;
+          }
+        }
+      };
       for (const record of records) {
-        if (++inspected > 128) { state.requestRefresh(); break; }
+        if (++inspected > 128) { refreshNeeded = true; break; }
         const target = record.target.nodeType === Node.ELEMENT_NODE ? record.target : record.target.parentElement;
         if (!target || target === host || target === pageStyle || target.closest('script, style')) continue;
         if (record.type === 'attributes' && record.attributeName === 'inert') continue;
@@ -1226,20 +1752,31 @@
           const visibility = value => (value || '').match(/(?:^|;)\s*(?:display|visibility|content-visibility)\s*:[^;]*/g)?.join(';');
           if (visibility(record.oldValue) === visibility(target.getAttribute('style'))) continue;
         }
+        // Portals can populate an existing sibling of main long after the click's first refresh.
+        // Inspect only changed subtrees while a request is pending; never poll the page for notices.
+        const notice = target.closest(noticeSelector + ', ' + replyPaneSelector);
+        if (notice) inspectNotice(notice);
+        for (const node of record.addedNodes) inspectNotice(node);
         const root = state.liveRoot;
         if (!root?.isConnected || root.contains(target) || target.contains(root)
-            || state.replyPane?.contains(target) || target.closest('title')) {
-          state.requestRefresh(); break;
+            || state.replyPane?.contains(target) || target.closest('title')
+            || (state.activeReplyOwner && (Date.now() < state.replyWatchUntil || target.closest(replyPaneSelector)))) {
+          refreshNeeded = true;
         }
+      }
+      state.tryRestoreReply();
+      if (refreshNeeded) {
+        state.queueRestoration();
+        state.requestRefresh();
       }
     });
     state.observer.observe(document.documentElement, {childList: true, characterData: true, subtree: true,
       attributes: true, attributeOldValue: true,
-      attributeFilter: ['class', 'hidden', 'aria-hidden', 'style', 'href', 'open', 'id', 'name', 'inert', 'data-floor', 'data-field', 'data-id', 'data-post-id',
+      attributeFilter: ['class', 'hidden', 'aria-hidden', 'aria-modal', 'role', 'style', 'href', 'open', 'id', 'name', 'inert', 'data-floor', 'data-field', 'data-id', 'data-comment-id', 'data-post-id',
         'data-total-count', 'data-total', 'data-reply-count',
         'src', 'srcset', 'data-src', 'data-original', 'data-original-src', 'data-lazy-src', 'data-actualsrc', 'data-srcset', 'alt']});
     state.scrollSource = (explicit = false) => {
-      if (state.disposed || document.hidden || !state.hasSnapshot) return;
+      if (state.disposed || document.hidden || !state.hasSnapshot || state.loading) return;
       if (state.tiebaRoot && state.historyLimited) return;
       const elapsed = Date.now() - (state.lastSourceScroll || 0);
       if (!explicit && elapsed < 400) {
@@ -1262,7 +1799,7 @@
       if (state.tiebaRoot && !state.tiebaClassic && !nearBottom) return;
       if (nearBottom) {
         const action = state.pageAction;
-        if (action?.kind === 'next' && !explicit) loadStatus.textContent = '本页已读完，点击“下一页”继续。';
+        if (action?.kind === 'next' && !explicit) state.setLoadStatus('本页已读完，点击“下一页”继续。');
         else if (state.beginLoad() && action?.node.isConnected && isPageAction(action.node) === action.kind) {
           if (action.kind === 'next') state.activeReplyOwner = null;
           action.node.click();
@@ -1327,7 +1864,7 @@
       if (control && (control.tagName !== 'SUMMARY' || !control.parentElement.open)) {
         event.preventDefault();
         if (control.tagName === 'SUMMARY') control.parentElement.open = true;
-        state.invoke(control.dataset.readerAction);
+        state.invoke(control.dataset.readerAction, control);
         return;
       }
       const link = event.target.closest('a[href]');
@@ -1339,6 +1876,7 @@
       if (details.dataset.readerKey && content.contains(details)) state.opened.set(details.dataset.readerKey, details.open);
     }, true);
     document.addEventListener('visibilitychange', state.visibility);
+    cancelLoad.addEventListener('click', () => state.finishLoad('已停止等待；已发出的网页请求仍可能继续返回。', false, false));
     refresh.addEventListener('click', state.refresh);
     document.documentElement.append(pageStyle, host);
     document.documentElement.setAttribute('data-happyu-agent-reading', '');

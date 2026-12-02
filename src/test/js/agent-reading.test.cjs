@@ -30,6 +30,867 @@ const text = page => page.evaluate(() => __happyuAgentReading.content.textConten
 const tiebaThread = readFileSync(join(__dirname,'fixtures/tieba-virtual-thread.html'),'utf8');
 const classicThread = readFileSync(join(__dirname,'fixtures/tieba-classic-thread.html'),'utf8');
 
+test('an unowned reply group tracks its own late response rather than another group or an earlier floor', async t=>{
+  const page=await fixture(t,'<main><div class="l_post">先前楼层<div class="reply-list">'
+    +'<div class="reply-item">楼层回复</div></div></div><div class="reply-list" id="target">'
+    +'<div class="reply-item">第一条</div><div class="reply-item">第二条</div><div class="reply-item">第三条</div>'
+    +'<button id="more">加载更多回复</button></div><div class="reply-list" id="other">'
+    +'<div class="reply-item">其他分组回复</div></div></main>');
+  await page.evaluate(()=>{
+    window.requests=0;document.querySelector('#more').onclick=()=>requests++;
+  });
+  await enable(page);await ready(page);await page.clock.install();
+  // An earlier floor must not override the group belonging to the clicked control.
+  await page.evaluate(()=>__happyuAgentReading.activeReplyOwner=document.querySelector('.l_post'));
+  const reader=page.locator('#happyu-agent-reading'), group=reader.locator('.replies-card').nth(1);
+  await group.evaluate(node=>node.open=true);
+  await group.getByRole('button',{name:'加载更多回复',exact:true}).click();
+  await page.clock.fastForward(20000);
+  assert.equal(await page.evaluate(()=>requests),1);
+  assert.equal(await group.locator('.reply-load-status').isVisible(),true);
+  await page.evaluate(()=>document.querySelector('#other').insertAdjacentHTML('beforeend',
+    '<div class="reply-item">无关分组的新回复</div>'));
+  await page.clock.runFor(1000);await ready(page);
+  assert.equal(await reader.locator('.load-status').isVisible(),true);
+  assert.equal(await group.locator('.reply-load-status').isVisible(),true);
+  await page.evaluate(()=>document.querySelector('#more').insertAdjacentHTML('beforebegin',
+    '<div class="reply-item">目标分组的第四条回复</div>'));
+  await page.clock.runFor(1000);await ready(page);
+  assert.equal(await group.locator('.reply-bubble').count(),4);
+  assert.equal(await reader.locator('.reply-load-status').count(),0);
+  assert.equal(await reader.locator('.load-status').isVisible(),false);
+});
+
+for(const late of [false,true])test('rebuilding an identified reply container preserves its '
+  +(late?'timed-out':'pending')+' request and expanded state', async t=>{
+  const page=await fixture(t,'<main><div class="reply-list" id="thread:replies">'
+    +'<div class="reply-item">第一页第一条</div><div class="reply-item">第一页第二条</div>'
+    +'<div class="reply-item">第一页第三条</div><p class="lzl_pager"><a href="#">2</a></p>'
+    +'</div><div class="reply-list" id="other"><div class="reply-item">其他分组</div></div></main>');
+  await page.clock.install();
+  await page.evaluate(()=>{
+    window.requests=0;
+    window.bindPager=()=>document.getElementById('thread:replies').querySelector('a').onclick=event=>{
+      event.preventDefault();requests++;
+    };
+    bindPager();
+    window.replaceReplies=complete=>{
+      const group=document.createElement('div');group.className='reply-list';group.id='thread:replies';
+      group.innerHTML=(complete?Array.from({length:4},(_,i)=>'<div class="reply-item">第二页回复'+i+'</div>').join(''):'')
+        +'<p class="lzl_pager"><a href="#">2</a></p>';
+      document.getElementById('thread:replies').replaceWith(group);bindPager();
+    };
+  });
+  await enable(page);await ready(page);
+  const reader=page.locator('#happyu-agent-reading'), group=reader.locator('.replies-card').first();
+  await group.evaluate(node=>node.open=true);
+  await group.getByRole('button',{name:'2',exact:true}).click();
+  await page.evaluate(()=>replaceReplies(false));
+  await page.clock.runFor(1000);await ready(page);
+  assert.equal(await group.locator('.reply-bubble').count(),0);
+  assert.equal(await group.evaluate(node=>node.open),true);
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.loading),true);
+  assert.equal(await group.getByRole('button',{name:'2',exact:true}).isDisabled(),true);
+  // Rebuilding another list must not complete the target request.
+  await page.evaluate(()=>document.getElementById('other').outerHTML=
+    '<div class="reply-list" id="other"><div class="reply-item">无关分组已更新</div></div>');
+  await page.clock.runFor(1000);await ready(page);
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.loading),true);
+  if(late){
+    await page.clock.fastForward(11000);await ready(page);
+    assert.equal(await group.locator('.reply-load-status').isVisible(),true);
+  }
+  await page.evaluate(()=>replaceReplies(true));
+  await page.clock.runFor(1000);await ready(page);
+  assert.equal(await group.locator('.reply-bubble').count(),4);
+  assert.equal(await group.evaluate(node=>node.open),true);
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.loading),false);
+  assert.equal(await reader.locator('.load-status').isVisible(),false);
+  assert.equal(await reader.locator('.reply-load-status').count(),0);
+  assert.equal(await group.getByRole('button',{name:'2',exact:true}).isEnabled(),true);
+  await page.clock.fastForward(11000);
+  assert.equal(await reader.locator('.load-status').isVisible(),false,'The completed request timer must be cancelled');
+  await group.getByRole('button',{name:'2',exact:true}).click();
+  assert.equal(await page.evaluate(()=>requests),2,'The rebuilt control must call its current source handler');
+});
+
+test('duplicate reply container IDs never associate one group response with another request', async t=>{
+  const groupHtml=label=>'<div class="reply-list" id="duplicate"><div class="reply-item">'+label
+    +'</div><p class="lzl_pager"><a href="#">2</a></p></div>';
+  const page=await fixture(t,'<main>'+groupHtml('目标回复')+groupHtml('其他分组')+'</main>');
+  await page.evaluate(()=>{
+    window.requests=0;document.querySelector('.lzl_pager a').onclick=event=>{event.preventDefault();requests++;};
+  });
+  await enable(page);await ready(page);await page.clock.install();
+  const reader=page.locator('#happyu-agent-reading'), group=reader.locator('.replies-card').first();
+  await group.evaluate(node=>node.open=true);
+  await group.getByRole('button',{name:'2',exact:true}).click();
+  await page.evaluate(()=>document.querySelectorAll('.reply-list')[1].insertAdjacentHTML('afterbegin',
+    '<div class="reply-item">无关分组的新回复</div>'));
+  await page.clock.runFor(1000);await ready(page);
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.loading),true);
+  assert.equal(await group.getByRole('button',{name:'2',exact:true}).isDisabled(),true);
+  await page.evaluate(()=>document.querySelector('.reply-list').insertAdjacentHTML('afterbegin',
+    '<div class="reply-item">目标分组的新回复</div>'));
+  await page.clock.runFor(1000);await ready(page);
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.loading),false);
+  assert.equal(await reader.locator('.replies-card').count(),2);
+  assert.equal(await page.evaluate(()=>requests),1);
+});
+
+for(const owned of [true,false])for(const responds of [true,false])test('clearing replies during pagination keeps '
+  +(owned?'the floor':'the unowned group')+' busy until '+(responds?'a smaller response arrives':'the request times out'), async t=>{
+  const page=await fixture(t,'<main>'+(owned?'<div class="l_post">楼层正文':'')
+    +'<div class="reply-list"><div class="reply-item">第一页第一条</div>'
+    +'<div class="reply-item">第一页第二条</div><div class="reply-item">第一页第三条</div>'
+    +'<p class="lzl_pager"><a href="#">2</a></p></div>'+(owned?'</div>':'')+'</main>');
+  await page.clock.install();
+  await page.evaluate(responds=>{
+    window.requests=window.completed=0;
+    document.querySelector('.lzl_pager a').onclick=event=>{
+      event.preventDefault();requests++;
+      document.querySelectorAll('.reply-item').forEach(node=>node.remove());
+      // A pager label change during the empty transition is not a response either.
+      document.querySelector('.lzl_pager a').textContent='3';
+      if(responds)setTimeout(()=>{
+        completed++;
+        document.querySelector('.lzl_pager').insertAdjacentHTML('beforebegin',
+          '<div class="reply-item">第二页唯一的新回复</div>');
+        document.querySelector('.lzl_pager a').textContent='4';
+      },5000);
+    };
+  },responds);
+  await enable(page);await ready(page);
+  const reader=page.locator('#happyu-agent-reading'), group=reader.locator('.replies-card');
+  await group.evaluate(node=>node.open=true);
+  assert.equal(await group.locator('.reply-bubble').count(),3);
+  await reader.getByRole('button',{name:'2',exact:true}).click();
+  await page.clock.runFor(1000);await ready(page);
+  assert.equal(await group.locator('.reply-bubble').count(),0);
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.loading),true);
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.loadTimer!==null),true);
+  assert.equal(await reader.getByRole('button',{name:'3',exact:true}).isDisabled(),true);
+  // Even a synthetic click bypassing the disabled DOM state must not reach the source.
+  await reader.getByRole('button',{name:'3',exact:true}).dispatchEvent('click');
+  assert.deepEqual(await page.evaluate(()=>({requests,completed})),{requests:1,completed:0});
+  await page.clock.runFor(responds?4500:10000);await ready(page);
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.loading),false);
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.loadTimer),null);
+  assert.equal(await group.locator('.reply-bubble').count(),responds?1:0);
+  assert.equal(await reader.locator('.load-status').isVisible(),!responds);
+  assert.equal(await reader.getByRole('button',{name:responds?'4':'3',exact:true}).isEnabled(),true);
+  assert.deepEqual(await page.evaluate(()=>({requests,completed})),{requests:1,completed:responds?1:0});
+  if(!responds){
+    assert.match(await reader.locator('.load-status').textContent(),/暂未收到新回复/);
+    await reader.getByRole('button',{name:'3',exact:true}).click();
+    assert.equal(await page.evaluate(()=>requests),2);
+    assert.equal(await page.evaluate(()=>__happyuAgentReading.loading),true);
+  }
+});
+
+for(const owned of [true,false])test('late reply pagination can replace three replies with one in '
+  +(owned?'a floor':'an unowned group')+' without accepting an empty page as success', async t=>{
+  const page=await fixture(t,'<main>'+(owned?'<div class="l_post">楼层正文':'')
+    +'<div class="reply-list" id="target"><div class="reply-item">第一页第一条</div>'
+    +'<div class="reply-item">第一页第二条</div><div class="reply-item">第一页第三条</div>'
+    +'<p class="lzl_pager"><a href="#">2</a></p></div>'+(owned?'</div>':'')+'</main>');
+  await page.evaluate(()=>{
+    window.requests=0;document.querySelector('.lzl_pager a').onclick=event=>{event.preventDefault();requests++;};
+  });
+  await enable(page);await ready(page);await page.clock.install();
+  const reader=page.locator('#happyu-agent-reading'), group=reader.locator('.replies-card');
+  await group.evaluate(node=>node.open=true);
+  await reader.getByRole('button',{name:'2',exact:true}).click();
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.loading),true);
+  assert.equal(await page.evaluate(()=>requests),1);
+  await page.clock.fastForward(11000);
+  assert.equal(await group.locator('.reply-load-status').isVisible(),true);
+  await page.evaluate(()=>document.querySelectorAll('.reply-item').forEach(node=>node.remove()));
+  await page.clock.runFor(1000);await ready(page);
+  assert.equal(await group.locator('.reply-bubble').count(),0);
+  assert.equal(await reader.locator('.load-status').isVisible(),true);
+  assert.equal(await group.locator('.reply-load-status').isVisible(),true);
+  await page.evaluate(()=>document.querySelector('.lzl_pager').insertAdjacentHTML('beforebegin',
+    '<div class="reply-item">第二页唯一的新回复</div>'));
+  await page.clock.runFor(1000);await ready(page);
+  assert.equal(await group.locator('.reply-bubble').count(),1);
+  assert.equal(await reader.locator('.reply-load-status').count(),0);
+  assert.equal(await reader.locator('.load-status').isVisible(),false);
+});
+
+test('a same-document thread switch cancels an ordinary pending reply and its timer before unlocking the new thread', async t=>{
+  const page=await fixture(t,tiebaThread,'https://tieba.baidu.com/p/pending-old-thread');
+  await page.evaluate(()=>{
+    document.querySelectorAll('.pb-lzl-item').forEach(node=>node.remove());
+    window.oldRequests=0;window.newRequests=0;
+    document.querySelector('.show-more-lzl').onclick=()=>oldRequests++;
+  });
+  await enable(page);await ready(page);await page.clock.install();
+  const reader=page.locator('#happyu-agent-reading');
+  await reader.locator('.replies-card>summary').click();
+  await reader.getByRole('button',{name:'展开 65 条回复',exact:true}).click();
+  await page.clock.fastForward(5000);
+  await page.evaluate(()=>{
+    history.pushState({},'',location.origin+'/p/pending-new-thread');
+    const owner=document.querySelector('[data-id="post-3"]');owner.setAttribute('data-id','new-post');
+    owner.querySelector('.pb-rich-text').textContent='新帖正文';
+    owner.querySelector('.show-more-lzl').onclick=()=>newRequests++;
+    __happyuAgentReading.refresh();
+  });
+  await ready(page);
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.loading),false);
+  await reader.locator('.replies-card>summary').click();
+  assert.equal(await reader.getByRole('button',{name:'展开 65 条回复',exact:true}).isEnabled(),true);
+  assert.equal(await reader.getByRole('button',{name:'倒序',exact:true}).isEnabled(),true);
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.activeReplyOwner),null);
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.replyWatchUntil),0);
+  await reader.getByRole('button',{name:'展开 65 条回复',exact:true}).click();
+  // Cross the old request's deadline, while the new request is still within its own.
+  await page.clock.fastForward(6000);
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.loading),true);
+  assert.deepEqual(await page.evaluate(()=>({oldRequests,newRequests})),{oldRequests:1,newRequests:1});
+  await page.evaluate(()=>document.querySelector('.show-more-lzl').before(Object.assign(document.createElement('div'),
+    {className:'pb-lzl-item',textContent:'新帖首条回复'})));
+  await page.waitForFunction(()=>!__happyuAgentReading.loading);
+  assert.equal(await reader.locator('.load-status').isVisible(),false);
+});
+
+test('a late reply clears its own timeout after the notice watch expires while unrelated updates keep the error', async t=>{
+  const page=await fixture(t,tiebaThread,'https://tieba.baidu.com/p/late-reply');
+  await page.evaluate(()=>document.querySelector('.show-more-lzl').onclick=()=>{});
+  await enable(page);await ready(page);await page.clock.install();
+  const reader=page.locator('#happyu-agent-reading');
+  await reader.locator('.replies-card>summary').click();
+  await reader.getByRole('button',{name:'展开 65 条回复',exact:true}).click();
+  await page.clock.fastForward(20000);
+  assert.equal(await reader.locator('.load-status').isVisible(),true);
+  await page.evaluate(()=>{
+    document.querySelector('[data-id="post-5"] .pb-rich-text').append('其他楼层更新');
+    document.querySelector('.show-more-lzl').textContent='展开更多回复';
+  });
+  await page.clock.runFor(1000);await ready(page);
+  assert.ok((await reader.locator('.reply-load-status').textContent()).includes('暂未收到新回复'));
+  await page.evaluate(()=>document.querySelector('.show-more-lzl').before(Object.assign(document.createElement('div'),
+    {className:'pb-lzl-item',textContent:'超过二十秒后返回的新回复'})));
+  await page.waitForFunction(()=>__happyuAgentReading.content.querySelectorAll('.reply-bubble').length===3);
+  assert.equal(await reader.locator('.reply-load-status').count(),0);
+  assert.equal(await reader.locator('.load-status').isVisible(),false);
+});
+
+test('a new floor request is not completed or unlocked by an old floor response', async t=>{
+  const page=await fixture(t,tiebaThread,'https://tieba.baidu.com/p/late-other-floor');
+  await page.evaluate(()=>{
+    document.querySelector('[data-id="post-5"] .comment-content').insertAdjacentHTML('beforeend',
+      '<div class="lzl-wrapper"><div class="show-more-lzl">展开 1 条回复</div></div>');
+    window.requests=0;document.querySelectorAll('.show-more-lzl').forEach(button=>button.onclick=()=>requests++);
+  });
+  await enable(page);await ready(page);await page.clock.install();
+  const reader=page.locator('#happyu-agent-reading');
+  await reader.locator('.replies-card>summary').first().click();
+  await reader.getByRole('button',{name:'展开 65 条回复',exact:true}).click();
+  await page.clock.fastForward(11000);
+  await reader.locator('.replies-card>summary').nth(1).click();
+  const next=reader.getByRole('button',{name:'展开 1 条回复',exact:true});
+  await next.click();
+  await page.evaluate(()=>document.querySelector('[data-id="post-3"] .show-more-lzl').before(
+    Object.assign(document.createElement('div'),{className:'pb-lzl-item',textContent:'上一楼层迟到的回复'})));
+  await page.waitForFunction(()=>__happyuAgentReading.content.textContent.includes('上一楼层迟到的回复'));
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.loading),true);
+  assert.equal(await next.isDisabled(),true);
+  assert.equal(await page.evaluate(()=>requests),2);
+  await page.evaluate(()=>document.querySelector('[data-id="post-5"] .show-more-lzl').before(
+    Object.assign(document.createElement('div'),{className:'pb-lzl-item',textContent:'当前楼层返回的回复'})));
+  await page.waitForFunction(()=>!__happyuAgentReading.loading);
+  assert.equal(await next.isEnabled(),true);
+  assert.equal(await reader.locator('.load-status').isVisible(),false);
+});
+
+for(const painting of [true,false])test('restoration keeps the source floor in view after a delayed scroll reset with '
+  +(painting?'animation frames':'the timer fallback')+' and restores scrolling styles on completion', async t=>{
+  const page=await fixture(t,tiebaThread,'https://tieba.baidu.com/p/source-scroll-reset');
+  await page.evaluate(()=>{
+    const scroller=document.querySelector('.pc-pb-box'), slot=document.querySelector('[data-key="post-3"]');
+    scroller.style.cssText='height:399px;width:372px;overflow:auto;overflow-anchor:auto!important;scroll-behavior:smooth!important';
+    const leading=document.createElement('div'), trailing=document.createElement('div');
+    leading.style.height='3200px';slot.before(leading);trailing.style.height='15000px';slot.parentElement.append(trailing);
+    const saved=slot.innerHTML;
+    window.requests=0;window.scrollResets=0;
+    const observer=new IntersectionObserver(entries=>{
+      for(const entry of entries){
+        if(entry.isIntersecting){
+          setTimeout(()=>{
+            const rect=slot.getBoundingClientRect(), root=scroller.getBoundingClientRect();
+            if(rect.bottom<root.top-1000||rect.top>root.bottom+1000||slot.firstChild)return;
+            slot.style.height='';slot.innerHTML=saved;
+            slot.querySelector('.show-more-lzl').onclick=()=>{
+              requests++;
+              setTimeout(()=>slot.querySelector('.show-more-lzl').before(Object.assign(document.createElement('div'),
+                {className:'pb-lzl-item',textContent:'回跳后成功加载的回复'})),150);
+            };
+          },150);
+        }else if(!slot.style.height){slot.style.height=slot.clientHeight+'px';slot.replaceChildren();}
+      }
+    },{root:scroller,rootMargin:'1000px 0px'});
+    slot.parentElement.__vue__={$options:{name:'VirtualList'},$props:{scrollDom:scroller},observer};
+    scroller.scrollTo({top:3200,behavior:'instant'});
+    observer.observe(slot);
+    scroller.addEventListener('scroll',()=>{
+      // Reproduce the supplied trace: the first scroll succeeds, then a later source
+      // update restores a distant position before the virtual floor mounts.
+      if(window.armReset&&!scrollResets&&scroller.scrollTop<5000){
+        scrollResets++;
+        setTimeout(()=>{
+          window.anchorDuringReset=getComputedStyle(scroller).overflowAnchor;
+          scroller.scrollTo({top:8011,behavior:'instant'});
+        },25);
+      }
+    });
+  });
+  await enable(page);await ready(page);
+  await page.evaluate(()=>document.querySelector('.pc-pb-box').scrollTo({top:15901,behavior:'instant'}));
+  await page.waitForFunction(()=>!document.querySelector('[data-key="post-3"] .pb-comment-item'));
+  const reader=page.locator('#happyu-agent-reading');
+  await reader.locator('.replies-card>summary').click();
+  await page.waitForFunction(()=>__happyuAgentReading.content.querySelector('button[data-reader-restore]')?.title.includes('点击恢复'));
+  const original=await page.evaluate(()=>{
+    const s=document.querySelector('.pc-pb-box');window.armReset=true;
+    return {top:s.scrollTop,anchor:s.style.getPropertyValue('overflow-anchor'),anchorPriority:s.style.getPropertyPriority('overflow-anchor'),
+      behavior:s.style.getPropertyValue('scroll-behavior'),behaviorPriority:s.style.getPropertyPriority('scroll-behavior'),reader:__happyuAgentReading.viewport.scrollTop};
+  });
+  if(!painting)await page.evaluate(()=>window.requestAnimationFrame=()=>0);
+  await reader.getByRole('button',{name:'展开 65 条回复',exact:true}).click();
+  await page.evaluate(()=>window.completedRestore=__happyuAgentReading.restoring);
+  await page.waitForFunction(()=>requests===1&&!__happyuAgentReading.loading,{},{timeout:3000});
+  assert.ok((await text(page)).includes('回跳后成功加载的回复'));
+  assert.equal(await page.evaluate(()=>scrollResets),1);
+  assert.equal(await page.evaluate(()=>anchorDuringReset),'none');
+  assert.deepEqual(await page.evaluate(()=>{
+    const s=document.querySelector('.pc-pb-box');
+    return {top:s.scrollTop,anchor:s.style.getPropertyValue('overflow-anchor'),anchorPriority:s.style.getPropertyPriority('overflow-anchor'),
+      behavior:s.style.getPropertyValue('scroll-behavior'),behaviorPriority:s.style.getPropertyPriority('scroll-behavior'),reader:__happyuAgentReading.viewport.scrollTop};
+  }),original);
+  assert.ok(await page.evaluate(()=>completedRestore.corrections>=1));
+  await page.evaluate(()=>document.querySelector('.pc-pb-box').scrollTo({top:7000,behavior:'instant'}));
+  await page.waitForTimeout(250);
+  assert.equal(await page.evaluate(()=>document.querySelector('.pc-pb-box').scrollTop),7000);
+  assert.equal(await page.evaluate(()=>requests),1);
+});
+
+test('persistent source scroll resets stop after six corrections without a polling loop or a late native click', async t=>{
+  const page=await fixture(t,tiebaThread,'https://tieba.baidu.com/p/persistent-scroll-reset');
+  await enable(page);await ready(page);
+  const reader=page.locator('#happyu-agent-reading');
+  await reader.locator('.replies-card>summary').click();
+  await page.evaluate(()=>{
+    const slot=document.querySelector('[data-key="post-3"]');slot.style.height='600px';slot.replaceChildren();
+    window.oldAnchor=document.querySelector('.pc-pb-box').style.getPropertyValue('overflow-anchor');
+  });
+  await page.waitForFunction(()=>__happyuAgentReading.content.querySelector('button[data-reader-restore]')?.title.includes('点击恢复'));
+  await reader.getByRole('button',{name:'展开 65 条回复',exact:true}).click();
+  await page.evaluate(()=>window.pendingRestore=__happyuAgentReading.restoring);
+  for(let i=0;i<7;i++){
+    await page.evaluate(()=>{
+      const scroller=document.querySelector('.pc-pb-box');
+      scroller.scrollTop=2000;scroller.dispatchEvent(new Event('scroll'));
+    });
+    if(i<6)await page.waitForFunction(count=>__happyuAgentReading.restoring?.corrections===count,i+1);
+  }
+  await page.waitForFunction(()=>!__happyuAgentReading.loading);
+  assert.ok((await reader.locator('.reply-load-status').textContent()).includes('持续改变滚动位置'));
+  assert.deepEqual(await page.evaluate(()=>({corrections:pendingRestore.corrections, scheduled:pendingRestore.scheduled,
+    frame:pendingRestore.frame,timer:pendingRestore.timer,anchor:document.querySelector('.pc-pb-box').style.getPropertyValue('overflow-anchor')})),
+    {corrections:6,scheduled:false,frame:null,timer:null,anchor:await page.evaluate(()=>oldAnchor)});
+  await page.evaluate(()=>document.querySelector('.pc-pb-box').scrollTop=1800);
+  await page.waitForTimeout(250);
+  assert.equal(await page.evaluate(()=>document.querySelector('.pc-pb-box').scrollTop),1800);
+});
+
+test('unloaded floor timeout stays beside the clicked replies without diagnostic controls', async t=>{
+  const page=await fixture(t,tiebaThread,'https://tieba.baidu.com/p/timeout-unloaded');
+  await enable(page);await ready(page);
+  const reader=page.locator('#happyu-agent-reading');
+  await reader.locator('.replies-card>summary').click();
+  await page.evaluate(()=>{
+    const slot=document.querySelector('[data-key="post-3"]');slot.style.height=slot.clientHeight+'px';slot.replaceChildren();
+  });
+  await page.waitForFunction(()=>__happyuAgentReading.content.querySelector('button[data-reader-restore]')?.title.includes('点击恢复'));
+  await page.clock.install();
+  await reader.getByRole('button',{name:'展开 65 条回复',exact:true}).click();
+  assert.equal(await reader.locator('.reply-load-status').count(),0);
+  assert.equal(await reader.locator('.load-status').isVisible(),false);
+  await page.clock.fastForward(9000);
+  assert.ok((await reader.locator('.reply-load-status').textContent()).includes('恢复楼层超时'));
+  assert.equal(await reader.locator('.load-status').isVisible(),true);
+  assert.equal(await reader.getByRole('button',{name:'复制诊断',exact:true}).count(),0);
+  assert.equal(await reader.getByRole('dialog',{name:'回复加载诊断'}).count(),0);
+  assert.equal(await reader.getByRole('button',{name:'展开 65 条回复',exact:true}).isEnabled(),true);
+  await reader.getByRole('button',{name:'展开 65 条回复',exact:true}).click();
+  assert.equal(await reader.locator('.reply-load-status').count(),0);
+  assert.equal(await reader.locator('.load-status').isVisible(),false);
+});
+
+test('a native reply timeout retains local feedback and clears it on navigation', async t=>{
+  const page=await fixture(t,tiebaThread,'https://tieba.baidu.com/p/timeout-live');
+  await page.evaluate(()=>{window.requests=0;document.querySelector('.show-more-lzl').onclick=()=>requests++;});
+  await enable(page);await ready(page);
+  const reader=page.locator('#happyu-agent-reading');
+  await reader.locator('.replies-card>summary').click();
+  await page.clock.install();
+  await reader.getByRole('button',{name:'展开 65 条回复',exact:true}).click();
+  await page.clock.fastForward(11000);
+  assert.ok((await reader.locator('.reply-load-status').textContent()).includes('暂未收到新回复'));
+  assert.equal(await reader.getByRole('button',{name:'复制诊断',exact:true}).count(),0);
+  assert.equal(await page.evaluate(()=>requests),1);
+  await reader.getByRole('button',{name:'展开 65 条回复',exact:true}).click();
+  assert.equal(await reader.locator('.reply-load-status').count(),0);
+  assert.equal(await reader.locator('.load-status').isVisible(),false);
+  await page.evaluate(()=>document.querySelector('.show-more-lzl').before(Object.assign(document.createElement('div'),
+    {className:'pb-lzl-item',textContent:'重试成功返回的新回复'})));
+  await page.waitForFunction(()=>!__happyuAgentReading.loading);
+  assert.equal(await reader.locator('.reply-load-status').count(),0);
+  assert.equal(await reader.locator('.load-status').isVisible(),false);
+  await page.evaluate(()=>{history.pushState({},'',location.origin+'/p/another-thread');__happyuAgentReading.refresh();});
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.replyFeedback),null);
+  assert.equal(await reader.locator('.reply-load-status').count(),0);
+  assert.equal(await reader.locator('.load-status').isVisible(),false);
+});
+
+test('a floor already in the native intersection range is reobserved instead of waiting forever for another scroll', async t=>{
+  const page=await fixture(t,tiebaThread,'https://tieba.baidu.com/p/stalled-intersection');
+  await page.evaluate(()=>{
+    const slot=document.querySelector('[data-key="post-3"]'), saved=slot.innerHTML;
+    window.requests=0;
+    const observer=new IntersectionObserver(entries=>{
+      for(const entry of entries)if(entry.isIntersecting&&!slot.firstChild){
+        slot.innerHTML=saved;
+        slot.querySelector('.show-more-lzl').onclick=()=>{
+          requests++;
+          slot.querySelector('.show-more-lzl').before(Object.assign(document.createElement('div'),
+            {className:'pb-lzl-item',textContent:'重新观察后返回的回复'}));
+        };
+      }
+      window.intersectionDelivered=true;
+    },{root:document.querySelector('.pc-pb-box'),rootMargin:'1000px 0px'});
+    slot.parentElement.__vue__={$options:{name:'VirtualList'},observer};
+    observer.observe(slot);
+  });
+  await page.waitForFunction(()=>window.intersectionDelivered);
+  await enable(page);await ready(page);
+  const reader=page.locator('#happyu-agent-reading');
+  await reader.locator('.replies-card>summary').click();
+  // Simulate an asynchronous Vue patch removing the slot content while its native
+  // observer still considers it intersecting. Scrolling to the same position sends no entry.
+  await page.evaluate(()=>{
+    const slot=document.querySelector('[data-key="post-3"]');slot.style.height=slot.clientHeight+'px';slot.replaceChildren();
+  });
+  await page.waitForFunction(()=>__happyuAgentReading.content.querySelector('button[data-reader-restore]')?.title.includes('点击恢复'));
+  await reader.getByRole('button',{name:'展开 65 条回复',exact:true}).click();
+  await page.waitForFunction(()=>requests===1&&!__happyuAgentReading.loading,{},{timeout:3000});
+  assert.ok((await text(page)).includes('重新观察后返回的回复'));
+});
+
+test('native IntersectionObserver remounts a cached floor and catches up its reset reply cursor without duplicate IDs', async t=>{
+  const page=await fixture(t,tiebaThread,'https://tieba.baidu.com/p/native-virtual-replies');
+  await page.evaluate(()=>{
+    const scroller=document.querySelector('.pc-pb-box'), slot=document.querySelector('[data-key="post-3"]');
+    const template=slot.querySelector('.pb-comment-item').outerHTML;
+    window.offsets=[];window.siteReplies=Array.from({length:8},(_,index)=>index);
+    const mount=()=>{
+      slot.innerHTML=template;
+      const group=slot.querySelector('.lzl-wrapper'), sample=group.querySelector('.pb-lzl-item').cloneNode(true);
+      group.querySelectorAll('.pb-lzl-item').forEach(node=>node.remove());
+      const button=group.querySelector('.show-more-lzl');button.textContent='展开更多回复';
+      const render=index=>{
+        const reply=sample.cloneNode(true);reply.__vue__={$props:{commentData:{id:String(index)}}};
+        reply.querySelector('.pb-rich-text').textContent='唯一回复 '+index;button.before(reply);
+      };
+      siteReplies.forEach(render);
+      // The downloaded pb component initializes its private offset to 4 on every mount,
+      // while its parent retains the already appended sub_post_list.
+      let offset=4;
+      button.onclick=()=>{
+        offsets.push(offset);
+        setTimeout(()=>{
+          for(let i=offset;i<offset+4;i++){siteReplies.push(i);render(i);}
+          offset+=4;
+        },30);
+      };
+    };
+    mount();
+    // Match core:1247: keep the item height, destroy its children outside rootMargin,
+    // recreate only on a native intersection change, not on a synthetic scroll callback.
+    window.siteObserver=new IntersectionObserver(entries=>{
+      for(const entry of entries){
+        if(entry.isIntersecting){slot.style.height='';if(!slot.firstChild)mount();}
+        else if(!slot.style.height){slot.style.height=slot.clientHeight+'px';slot.replaceChildren();}
+      }
+    },{root:scroller,rootMargin:'1000px 0px',threshold:0});
+    siteObserver.observe(slot);
+  });
+  await enable(page);await ready(page);
+  const reader=page.locator('#happyu-agent-reading');
+  await reader.locator('.replies-card>summary').click();
+  assert.equal(await reader.locator('.reply-bubble').count(),8);
+  await page.evaluate(()=>document.querySelector('.pc-pb-box').scrollTop=3500);
+  await page.waitForFunction(()=>!document.querySelector('[data-key="post-3"] .pb-comment-item'));
+  await page.waitForFunction(()=>__happyuAgentReading.content.querySelector('button[data-reader-restore]')?.title.includes('点击恢复'));
+  const originalTop=await page.evaluate(()=>document.querySelector('.pc-pb-box').scrollTop);
+  await reader.getByRole('button',{name:'展开更多回复',exact:true}).click();
+  await page.waitForFunction(()=>!__happyuAgentReading.loading&&offsets.length>0);
+  assert.deepEqual(await page.evaluate(()=>offsets),[4,8]);
+  assert.equal(await reader.locator('.reply-bubble').count(),12);
+  assert.equal(await reader.locator('.reply-bubble').evaluateAll(nodes=>new Set(nodes.map(node=>node.dataset.readerReplyId)).size),12);
+  assert.equal(await page.evaluate(()=>document.querySelector('.pc-pb-box').scrollTop),originalTop);
+});
+
+for(const stop of ['limit','cancel','exhausted'])test('replaying a reset native reply cursor stops on '+stop+' and preserves unique cached replies', async t=>{
+  const page=await fixture(t,tiebaThread,'https://tieba.baidu.com/p/replay-'+stop);
+  await page.evaluate(stop=>{
+    const owner=document.querySelector('[data-id="post-3"]'), button=owner.querySelector('.show-more-lzl');
+    owner.querySelectorAll('.pb-lzl-item').forEach((reply,index)=>reply.setAttribute('data-comment-id','existing-'+index));
+    window.requests=0;
+    button.onclick=()=>{
+      requests++;
+      window.respond=()=>{
+        button.before(owner.querySelector('.pb-lzl-item').cloneNode(true));
+        button.textContent='展开更多回复';
+        if(stop==='exhausted')button.remove();
+      };
+      if(stop!=='cancel')respond();
+    };
+  },stop);
+  await enable(page);await ready(page);
+  const reader=page.locator('#happyu-agent-reading');
+  await reader.locator('.replies-card>summary').click();
+  await reader.getByRole('button',{name:'展开 65 条回复',exact:true}).click();
+  if(stop==='cancel'){
+    // Simulate stopping an in-flight restored request, then a late duplicate response.
+    await page.evaluate(()=>{__happyuAgentReading.finishLoad('已停止等待');respond();});
+    await page.waitForTimeout(900);await ready(page);
+  }else await page.waitForFunction(()=>!__happyuAgentReading.loading);
+  assert.equal(await page.evaluate(()=>requests),stop==='limit'?8:1);
+  assert.equal(await reader.locator('.reply-bubble').count(),2);
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.replyProgress),null);
+  if(stop==='limit')assert.ok((await reader.locator('.load-status').textContent()).includes('已停止自动续载'));
+  if(stop==='exhausted')assert.ok((await reader.locator('.load-status').textContent()).includes('不再提供更多回复'));
+});
+
+test('the initial modern snapshot also removes repeated known reply IDs but keeps equal text from different IDs', async t=>{
+  const page=await fixture(t,tiebaThread,'https://tieba.baidu.com/p/repeated-source-ids');
+  await page.evaluate(()=>{
+    const group=document.querySelector('.lzl-wrapper'), replies=group.querySelectorAll('.pb-lzl-item');
+    replies[0].setAttribute('data-comment-id','1');replies[1].setAttribute('data-comment-id','2');
+    const duplicate=replies[0].cloneNode(true), another=replies[0].cloneNode(true);
+    another.setAttribute('data-comment-id','3');
+    group.querySelector('.show-more-lzl').before(duplicate,another);
+  });
+  await enable(page);await ready(page);
+  assert.equal(await page.locator('#happyu-agent-reading .reply-bubble').count(),3);
+  assert.equal(await page.locator('#happyu-agent-reading .replies-card>summary').textContent(),'69 条回复 · 已加载 3 条');
+});
+
+test('cached Tieba reply buttons restore one virtual floor, merge replies and preserve reader/source positions', async t=>{
+  const page=await fixture(t,tiebaThread,'https://tieba.baidu.com/p/restore-floor');
+  await page.evaluate(()=>{
+    const owner=document.querySelector('[data-id="post-3"]');
+    owner.querySelectorAll('.pb-lzl-item').forEach((node,index)=>node.setAttribute('data-comment-id','reply-'+index));
+    window.previewHTML=owner.outerHTML;
+    const history=owner.querySelector('.pb-lzl-item').cloneNode(true);
+    history.setAttribute('data-comment-id','reply-2');history.querySelector('.pb-rich-text').textContent='先前加载的历史回复';
+    owner.querySelector('.show-more-lzl').before(history);
+    owner.querySelector('.show-more-lzl').textContent='展开 64 条回复';
+    window.requests=0;window.mounts=0;
+    document.querySelector('.pc-pb-box').addEventListener('scroll',()=>{
+      const slot=document.querySelector('[data-key="post-3"]'), state=window.__happyuAgentReading;
+      if(state?.restoring?.phase==='waiting'&&!slot.querySelector('.pb-comment-item')){
+        mounts++;
+        slot.innerHTML=previewHTML;
+        // Exercise the real site's optional Vue prop when reply IDs are not rendered as attributes.
+        const fresh=slot.querySelector('.pb-comment-item');
+        fresh.querySelectorAll('.pb-lzl-item').forEach((node,index)=>{
+          node.removeAttribute('data-comment-id');node.__vue__={$props:{commentData:{id:'reply-'+index}}};
+        });
+        fresh.querySelector('.post-meta, .comment-desc-left').textContent='稍后重建的时间';
+        fresh.querySelector('.show-more-lzl').onclick=()=>{
+          requests++;
+          window.respond=()=>{
+            fresh.querySelectorAll('.pb-lzl-item')[1].querySelector('.pb-rich-text').textContent='第二条回复已更新';
+            for(const id of ['reply-2','reply-3']){
+              const reply=fresh.querySelector('.pb-lzl-item').cloneNode(true);
+              reply.setAttribute('data-comment-id',id);reply.querySelector('.pb-rich-text').textContent='先前加载的历史回复';
+              fresh.querySelector('.show-more-lzl').before(reply);
+            }
+            fresh.querySelector('.show-more-lzl').textContent='展开 63 条回复';
+          };
+        };
+      }else if(requests&& !state?.restoring&&document.querySelector('.pc-pb-box').scrollTop>=500){
+        slot.replaceChildren();
+      }
+    });
+  });
+  await enable(page);await ready(page);
+  const reader=page.locator('#happyu-agent-reading');
+  await reader.locator('.replies-card>summary').click();
+  const before=await page.evaluate(()=>{
+    const state=__happyuAgentReading;
+    state.viewport.scrollTop=120;state.lastScroll=state.viewport.scrollTop;
+    const slot=document.querySelector('[data-key="post-3"]');slot.style.height=slot.offsetHeight+'px';slot.replaceChildren();
+    document.querySelector('.pc-pb-box').scrollTop=800;
+    return state.viewport.scrollTop;
+  });
+  await page.waitForFunction(()=>__happyuAgentReading.content.querySelector('button[data-reader-restore]')?.title.includes('点击恢复'));
+  await reader.getByRole('button',{name:'展开 64 条回复',exact:true}).click();
+  await page.waitForFunction(()=>requests===1);
+  await page.waitForTimeout(350);
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.loading),true,'Recreated preview/count labels must not settle the actual request');
+  assert.equal(await reader.locator('.reply-bubble').count(),3);
+  assert.equal(await reader.locator('.replies-card>summary').textContent(),'67 条回复 · 已加载 3 条');
+  await page.evaluate(()=>respond());
+  await page.waitForFunction(()=>!__happyuAgentReading.loading&&__happyuAgentReading.content.querySelectorAll('.reply-bubble').length===4);
+  await page.waitForTimeout(100);
+  assert.deepEqual(await page.evaluate(()=>({requests,mounts,restore:__happyuAgentReading.restoring,
+    sourceTop:document.querySelector('.pc-pb-box').scrollTop,readerTop:__happyuAgentReading.viewport.scrollTop})),
+    {requests:1,mounts:1,restore:null,sourceTop:800,readerTop:before});
+  assert.ok((await text(page)).includes('第二条回复已更新'));
+  assert.equal(await reader.locator('.reply-bubble').filter({hasText:'先前加载的历史回复'}).count(),2);
+  assert.equal(await reader.locator('.replies-card>summary').textContent(),'67 条回复 · 已加载 4 条');
+  assert.equal(await reader.locator('.replies-card').evaluate(node=>node.open),true);
+  assert.equal(await reader.getByRole('button',{name:'停止等待'}).isVisible(),false);
+});
+
+test('id-less modern replies merge by repeated content while relative timestamps change', async t=>{
+  const page=await fixture(t,tiebaThread,'https://tieba.baidu.com/p/restore-no-ids');
+  await page.evaluate(()=>{
+    const group=document.querySelector('.lzl-wrapper'), reply=group.querySelector('.pb-lzl-item');
+    group.querySelectorAll('.pb-lzl-item')[1].replaceWith(reply.cloneNode(true));
+    window.originalPreview=document.querySelector('[data-id="post-3"]').outerHTML;
+  });
+  await enable(page);await ready(page);
+  await page.evaluate(()=>{
+    document.querySelector('[data-id="post-3"]').outerHTML=originalPreview;
+    document.querySelectorAll('.pb-lzl-item .comment-desc-left').forEach(node=>node.textContent='2 小时前');
+  });
+  await page.waitForTimeout(900);await ready(page);
+  assert.equal(await page.locator('#happyu-agent-reading .reply-bubble').count(),2);
+  await page.evaluate(()=>{
+    const group=document.querySelector('.lzl-wrapper');
+    group.querySelector('.show-more-lzl').before(group.querySelector('.pb-lzl-item').cloneNode(true));
+    group.querySelector('.show-more-lzl').textContent='展开 64 条回复';
+  });
+  await page.waitForFunction(()=>__happyuAgentReading.content.querySelectorAll('.reply-bubble').length===3);
+  assert.equal(await page.locator('#happyu-agent-reading .replies-card>summary').textContent(),'67 条回复 · 已加载 3 条');
+  await page.evaluate(()=>document.querySelectorAll('.pb-lzl-item').forEach((node,index)=>node.setAttribute('data-comment-id','hydrated-'+index)));
+  await page.waitForFunction(()=>__happyuAgentReading.content.querySelectorAll('[data-reader-reply-id]').length===3);
+  assert.equal(await page.locator('#happyu-agent-reading .reply-bubble').count(),3,'Hydrated IDs must not duplicate prior id-less replies');
+  await page.evaluate(()=>{
+    const group=document.querySelector('.lzl-wrapper'), another=group.querySelector('.pb-lzl-item').cloneNode(true);
+    another.setAttribute('data-comment-id','hydrated-new');group.querySelector('.show-more-lzl').before(another);
+  });
+  await page.waitForFunction(()=>__happyuAgentReading.content.querySelectorAll('.reply-bubble').length===4);
+});
+
+test('large cached reply merges yield before replacing visible cards and release work on disposal', async t=>{
+  const replies=Array.from({length:2000},(_,index)=>'<div class="pb-lzl-item" data-comment-id="'+index+'">缓存回复 '+index+'</div>').join('');
+  const page=await fixture(t,'<div class="image-text"><div class="pb-content-wrap">正文</div><div class="pc-pb-comments">'
+    +'<div class="pb-comment-item" data-id="1"><div class="lzl-wrapper">'+replies+'</div></div></div></div>',
+    'https://tieba.baidu.com/p/large-reply-merge');
+  await enable(page);await ready(page);
+  await deterministic(page);
+  await page.evaluate(()=>{
+    const group=document.querySelector('.lzl-wrapper');
+    group.replaceChildren(...[...group.children].slice(0,10));
+    __happyuAgentReading.refresh();
+    for(let i=0;i<100&&__happyuAgentReading.phase!=='merge';i++)tick();
+    window.visibleCard=__happyuAgentReading.cards.get('post:1');
+    tick();
+  });
+  assert.deepEqual(await page.evaluate(()=>({phase:__happyuAgentReading.phase, pending:Boolean(__happyuAgentReading.cursor),
+    loaded:visibleCard.querySelectorAll('.reply-bubble').length,same:visibleCard===__happyuAgentReading.cards.get('post:1')})),
+    {phase:'merge',pending:true,loaded:2000,same:true});
+  await page.evaluate(()=>{window.old=__happyuAgentReading;old.dispose();});
+  assert.deepEqual(await page.evaluate(()=>({iterator:old.mergeIterator,frames:framesPending.size,timers:timersPending.size})),
+    {iterator:null,frames:0,timers:0});
+});
+
+test('a missing virtual slot reports a recoverable failure without discarding cached replies', async t=>{
+  const page=await fixture(t,tiebaThread,'https://tieba.baidu.com/p/missing-slot');
+  await enable(page);await ready(page);
+  const reader=page.locator('#happyu-agent-reading');
+  await reader.locator('.replies-card>summary').click();
+  await page.evaluate(()=>document.querySelector('[data-key="post-3"]').remove());
+  await page.waitForFunction(()=>__happyuAgentReading.content.querySelector('button[data-reader-restore]')?.title.includes('点击恢复'));
+  await reader.getByRole('button',{name:'展开 65 条回复',exact:true}).click();
+  assert.ok((await reader.locator('.load-status').textContent()).includes('没有保留此楼层的占位'));
+  assert.equal(await reader.locator('.reply-bubble').count(),2);
+  assert.equal(await page.evaluate(()=>Boolean(__happyuAgentReading.loading)),false);
+});
+
+for(const stop of ['timeout','cancel','hidden','dispose','navigate'])test('virtual floor restoration stops on '+stop+' without clicking a recycled or late source button', async t=>{
+  const page=await fixture(t,tiebaThread,'https://tieba.baidu.com/p/stop-restore');
+  await page.evaluate(()=>window.requests=0);
+  await enable(page);await ready(page);
+  const reader=page.locator('#happyu-agent-reading');
+  await reader.locator('.replies-card>summary').click();
+  await page.evaluate(()=>{
+    window.savedOwner=document.querySelector('[data-id="post-3"]').outerHTML;
+    const slot=document.querySelector('[data-key="post-3"]');slot.style.height='600px';slot.replaceChildren();
+  });
+  await page.waitForFunction(()=>__happyuAgentReading.content.querySelector('button[data-reader-restore]')?.title.includes('点击恢复'));
+  await page.clock.install();
+  await reader.getByRole('button',{name:'展开 65 条回复',exact:true}).click();
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.restoring.phase),'waiting');
+  await page.evaluate(()=>window.pendingRestore=__happyuAgentReading.restoring);
+  // A virtual slot may be recycled for a different post; its more button must never be used.
+  await page.evaluate(()=>{
+    const slot=document.querySelector('[data-key="post-3"]');slot.innerHTML=savedOwner;
+    slot.querySelector('.pb-comment-item').setAttribute('data-id','different-post');
+    slot.querySelector('.show-more-lzl').onclick=()=>requests++;
+  });
+  if(stop==='timeout')await page.clock.fastForward(9000);
+  else if(stop==='cancel')await reader.getByRole('button',{name:'停止等待'}).click();
+  else await page.evaluate(stop=>{
+    window.old=__happyuAgentReading;
+    if(stop==='hidden'){
+      Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});document.dispatchEvent(new Event('visibilitychange'));
+    }else if(stop==='dispose')old.dispose();
+    else{history.pushState({},'', location.origin+'/p/another-thread');old.refresh();}
+  },stop);
+  assert.equal(await page.evaluate(()=>Boolean((window.old||__happyuAgentReading).restoring)),false);
+  assert.deepEqual(await page.evaluate(()=>({scheduled:pendingRestore.scheduled,frame:pendingRestore.frame,timer:pendingRestore.timer,
+    anchor:document.querySelector('.pc-pb-box').style.getPropertyValue('overflow-anchor'),
+    behavior:document.querySelector('.pc-pb-box').style.getPropertyValue('scroll-behavior')})),
+    {scheduled:false,frame:null,timer:null,anchor:'',behavior:''});
+  if(stop==='timeout')assert.ok((await reader.locator('.load-status').textContent()).includes('恢复楼层超时'));
+  await page.evaluate(()=>{
+    const slot=document.querySelector('[data-key="post-3"]');slot.innerHTML=savedOwner;
+    slot.querySelector('.show-more-lzl').onclick=()=>requests++;
+  });
+  await page.clock.fastForward(12000);
+  assert.equal(await page.evaluate(()=>requests),0);
+  assert.equal(await page.evaluate(()=>Boolean((window.old||__happyuAgentReading).loading)),false);
+});
+
+test('pending replies reject repeat clicks, pause source scrolling and wait for reply content rather than unrelated changes', async t => {
+  const page=await fixture(t,tiebaThread,'https://tieba.baidu.com/p/pending-replies');
+  await page.evaluate(()=>{
+    window.requests=0;
+    document.querySelector('.show-more-lzl').onclick=()=>requests++;
+    window.completeReply=()=>{
+      const button=document.querySelector('.show-more-lzl');
+      button.before(Object.assign(document.createElement('div'),{className:'pb-lzl-item',textContent:'异步返回的新回复'}));
+      button.textContent='展开 64 条回复';
+    };
+  });
+  await enable(page);await ready(page);
+  const reader=page.locator('#happyu-agent-reading');
+  await reader.locator('.replies-card>summary').click();
+  await reader.getByRole('button',{name:'展开 65 条回复',exact:true}).click();
+  assert.equal(await reader.getByRole('button',{name:'展开 65 条回复',exact:true}).isDisabled(),true);
+  assert.equal(await reader.getByRole('button',{name:'展开 65 条回复',exact:true}).getAttribute('aria-busy'),'true');
+  assert.equal(await page.evaluate(()=>{
+    const state=__happyuAgentReading, button=[...state.content.querySelectorAll('button[data-reader-action]')]
+      .find(button=>button.textContent==='展开 65 条回复');
+    for(let i=0;i<3;i++)button.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+    const surface=document.querySelector('.pc-pb-box'), top=surface.scrollTop;
+    state.scrollSource(true);
+    return surface.scrollTop===top&&requests===1;
+  }),true);
+  await page.evaluate(()=>{
+    document.querySelector('[data-id="post-5"] .pb-rich-text').append('与目标回复无关的更新');
+    document.querySelector('.show-more-lzl').textContent='正在加载…';
+  });
+  await page.waitForTimeout(2800);
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.loading),true,'A slow reply must outlive the old 2.5s timeout');
+  assert.ok((await reader.locator('.load-status').textContent()).includes('正在展开'));
+  await page.evaluate(()=>completeReply());
+  await page.waitForFunction(()=>!__happyuAgentReading.loading&&__happyuAgentReading.content.querySelectorAll('.reply-bubble').length===3);
+  assert.equal(await reader.getByRole('button',{name:'展开 64 条回复',exact:true}).isEnabled(),true);
+  assert.ok((await reader.locator('.load-status').textContent()).includes('已更新'));
+  await page.evaluate(()=>document.querySelector('[data-key="post-3"]').replaceChildren());
+  await page.waitForFunction(()=>[...__happyuAgentReading.content.querySelectorAll('button[data-reader-action]')]
+    .some(button=>button.textContent==='展开 64 条回复'&&button.title.includes('点击恢复')));
+  assert.equal(await reader.getByRole('button',{name:'展开 64 条回复',exact:true}).isEnabled(),true);
+  assert.equal(await reader.locator('.reply-bubble').count(),3);
+});
+
+test('an async portal in an existing sibling refreshes after the initial extraction and waits for its replies', async t => {
+  const page=await fixture(t,'<main><div class="l_post" data-floor="1"><p>楼层正文</p>'
+    +'<button id="open">查看 5 条回复</button></div></main><div id="portals"></div>');
+  await page.evaluate(()=>document.querySelector('#open').onclick=()=>{
+    window.mountReplyPane=()=>{
+      document.querySelector('#portals').innerHTML='<div role="dialog"><header><button aria-label="关闭">×</button></header>'
+        +'<section id="async-replies">正在加载…</section></div>';
+      document.querySelector('[role="dialog"] button').onclick=()=>document.querySelector('[role="dialog"]').remove();
+    };
+  });
+  await enable(page);await ready(page);
+  const reader=page.locator('#happyu-agent-reading');
+  await reader.getByRole('button',{name:'查看 5 条回复'}).click();
+  await page.waitForTimeout(350);
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.replyPane),null);
+  await page.evaluate(()=>mountReplyPane());
+  await reader.getByRole('button',{name:'关闭回复'}).waitFor();
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.loading),true);
+  await page.evaluate(()=>document.querySelector('#async-replies').innerHTML=
+    '<div><a href="/home/main?un=A">回复者A</a><p>异步弹窗回复</p></div>');
+  await page.waitForFunction(()=>!__happyuAgentReading.loading&&__happyuAgentReading.content.textContent.includes('异步弹窗回复'));
+  assert.equal(await reader.locator('.reply-bubble').count(),1);
+  await reader.getByRole('button',{name:'关闭回复'}).click();
+  await page.waitForFunction(()=>!__happyuAgentReading.content.textContent.includes('异步弹窗回复'));
+});
+
+for(const login of [true,false])test(login?'source login prompts are reported without exposing their forms'
+  :'fresh network notices are reported and stale outside notices do not prematurely finish a reply', async t=>{
+  const page=await fixture(t,tiebaThread+'<div id="notices"><div role="alert">网络请求失败（旧提示）</div></div>',
+    'https://tieba.baidu.com/p/source-notices');
+  await page.evaluate(()=>document.querySelector('.show-more-lzl').onclick=()=>{
+    document.querySelector('[data-id="post-5"] .pb-rich-text').append('其他楼层更新');
+  });
+  await enable(page);await ready(page);
+  const reader=page.locator('#happyu-agent-reading');
+  await reader.locator('.replies-card>summary').click();
+  await reader.getByRole('button',{name:'展开 65 条回复',exact:true}).click();
+  await page.waitForTimeout(350);
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.loading),true);
+  await page.evaluate(login=>{
+    // A main-root mutation appears earlier in the same observer batch than the portal notification.
+    document.querySelector('[data-id="post-5"] .pb-rich-text').append('再次更新');
+    const notice=document.createElement('div');
+    if(login){
+      notice.id='passport-login-pop-dialog';notice.setAttribute('role','dialog');
+      notice.innerHTML='<form><input type="password"><button>登录</button></form>';
+    }else{
+      notice.className='el-message';notice.innerHTML='<span>网络请求失败，请稍后重试</span>';
+    }
+    document.querySelector('#notices').append(notice);
+  },login);
+  await page.waitForFunction(()=>!__happyuAgentReading.loading);
+  assert.ok((await reader.locator('.load-status').textContent()).includes(login?'登录或验证':'网络请求失败'));
+  assert.equal(await reader.getByRole('button',{name:'展开 65 条回复',exact:true}).isEnabled(),true);
+  assert.equal(await reader.locator('input, form').count(),0);
+  assert.equal(await page.evaluate(()=>document.body.inert),true);
+});
+
+test('reply timeout releases busy buttons for retry and disposal cancels the longer wait', async t=>{
+  const page=await fixture(t,tiebaThread,'https://tieba.baidu.com/p/reply-timeout');
+  await page.evaluate(()=>{window.requests=0;document.querySelector('.show-more-lzl').onclick=()=>requests++;});
+  await enable(page);await ready(page);
+  await page.clock.install();
+  const reader=page.locator('#happyu-agent-reading');
+  await reader.locator('.replies-card>summary').click();
+  await reader.getByRole('button',{name:'展开 65 条回复',exact:true}).click();
+  await page.clock.fastForward(11000);
+  await page.waitForFunction(()=>!__happyuAgentReading.loading);
+  assert.ok((await reader.locator('.load-status').textContent()).includes('暂未收到新回复'));
+  assert.equal(await reader.getByRole('button',{name:'展开 65 条回复',exact:true}).isEnabled(),true);
+  await reader.getByRole('button',{name:'展开 65 条回复',exact:true}).click();
+  assert.equal(await page.evaluate(()=>requests),2);
+  await page.evaluate(()=>{window.old=__happyuAgentReading;old.dispose();});
+  await page.clock.fastForward(11000);
+  assert.deepEqual(await page.evaluate(()=>({loading:old.loading,timer:old.loadTimer,owner:old.loadOwner,snapshot:old.loadSnapshot})),
+    {loading:false,timer:null,owner:null,snapshot:null});
+});
+
 test('Tieba reply titles distinguish total from loaded and retain known totals across incremental loads', async t => {
   const page=await fixture(t,tiebaThread,'https://tieba.baidu.com/p/counts');
   await page.evaluate(()=>{
