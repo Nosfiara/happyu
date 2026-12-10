@@ -1,0 +1,42 @@
+<!doctype html><meta charset="utf-8"><title>消息 - 飞书</title>
+<style>.messageList .scroller {height:400px;overflow:auto}.js-message-item{min-height:100px}.feed-main-list{height:150px;overflow:auto}</style>
+<div id="root-messenger"><nav>视频会议 云文档 日历 工作台</nav>
+  <div class="feed-main-list scroller">
+    <div data-feed-id="alpha"><div class="a11y_feed_card_item" data-feed-active="true">
+      <div class="a11y_feed_card_main"><div><div><div class="_2b17aec6">研发群</div></div></div><div class="feed-preview">最近消息</div></div>
+      <span class="ud__badge__badge__content">2</span></div></div>
+    <div data-feed-id="beta"><div class="a11y_feed_card_item" data-feed-active="false">
+      <div class="a11y_feed_card_main"><div><div><div class="_2b17aec6">设计群</div></div></div><div class="feed-preview">另一会话</div></div>
+    </div></div>
+  </div>
+  <div id="root-messenger-chat"><div class="chatWindow_header_title"><span class="chatWindow_chatName">研发群</span></div>
+  <div class="chat-tabPanel chat-tabPanel-active"><div class="messageList"><div class="scroller"><div class="list_items"></div></div></div></div>
+  <div class="chatEditor" contenteditable="true">不能显示的输入区</div><button id="send">发送消息</button>
+</div></div>
+<script>
+  window.fakeFeishu={active:'alpha',historyRequests:0,sends:0,historyPending:false};
+  const f=fakeFeishu, items=document.querySelector('.list_items'), scroller=document.querySelector('.messageList .scroller');
+  f.message=(group,index,extra='')=>`<div class="messageItem-wrapper" data-id="${group}-${index}"><div class="js-message-item message-item ${index===29?'message-self':'message-not-self'}" id="${group}-${index}" data-position="${index}">
+    <span class="message-info-name">${index===29?'我':'成员甲'}</span><span class="message-timestamp">12:${String(index%60).padStart(2,'0')}</span>
+    <div class="message-section-left">${extra}<div class="message-content"><div class="richTextContainer"><p>${group} 消息 ${index}</p><p>用于验证长消息和阅读位置。</p></div></div></div>
+  </div></div>`;
+  f.render=(group,start=10,end=30)=>{items.innerHTML=Array.from({length:end-start},(_,i)=>f.message(group,start+i)).join('');};
+  f.render('alpha');scroller.scrollTop=scroller.scrollHeight;
+  document.querySelectorAll('[data-feed-id]').forEach(row=>row.onclick=()=>{
+    const group=row.dataset.feedId; f.active=group;
+    document.querySelectorAll('[data-feed-active]').forEach(n=>n.dataset.feedActive=String(n.closest('[data-feed-id]')===row));
+    document.querySelector('.chatWindow_chatName').textContent=group==='alpha'?'研发群':'设计群';
+    // The old list intentionally stays mounted while the next conversation is fetched.
+    setTimeout(()=>{f.render(group);scroller.scrollTop=scroller.scrollHeight;},250);
+  });
+  scroller.addEventListener('scroll',()=>{
+    if(scroller.scrollTop!==0||!f.historyEnabled||f.historyPending)return;
+    f.historyRequests++;f.historyPending=true;
+    setTimeout(()=>{
+      items.insertAdjacentHTML('afterbegin',Array.from({length:10},(_,i)=>f.message(f.active,i)).join(''));
+      scroller.scrollTop=1000; f.historyPending=false;
+    },250);
+  });
+  f.append=index=>items.insertAdjacentHTML('beforeend',f.message(f.active,index));
+  document.querySelector('#send').onclick=()=>f.sends++;
+</script>

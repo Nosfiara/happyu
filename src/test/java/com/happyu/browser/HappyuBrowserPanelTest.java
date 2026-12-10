@@ -121,6 +121,8 @@ public final class HappyuBrowserPanelTest extends LightPlatformTestCase {
             settings.setAgentReadingMode(true);
             String enabled = (String) script.get(panel);
             assertTrue(enabled.contains("Agent · 阅读"));
+            assertTrue(enabled.contains("Agent · 消息"));
+            assertTrue(enabled.contains("滚轮缩放 · 放大后拖动查看"));
             assertTrue(enabled.contains("getComputedStyle(node)"));
             assertTrue(panel.isSleeping());
             assertFalse(panel.isBrowserStarted());

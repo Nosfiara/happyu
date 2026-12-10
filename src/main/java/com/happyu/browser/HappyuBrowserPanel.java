@@ -59,6 +59,8 @@ public final class HappyuBrowserPanel implements Disposable {
     private static final Logger LOG = Logger.getInstance(HappyuBrowserPanel.class);
     private static final String CONTENT_MODE_SCRIPT = loadScript("content-mode.js");
     private static final String AGENT_READING_SCRIPT = loadScript("agent-reading.js");
+    private static final String FEISHU_READING_SCRIPT = loadScript("feishu-reading.js");
+    private static final String IMAGE_PREVIEW_SCRIPT = loadScript("image-preview.js");
     public static final String HOME_URL = "https://www.baidu.com/";
     public static final int DEFAULT_ZOOM_PERCENT = 100;
     private static final Pattern MEDIA_URL = Pattern.compile(".*\\.(png|jpe?g|gif|webp|svg|ico|bmp|avif)(\\?.*)?$");
@@ -724,7 +726,8 @@ public final class HappyuBrowserPanel implements Disposable {
                 "function(code, message) { reject(new Error(message)); }") + " })";
         String reader = agentReadingMode ? AGENT_READING_SCRIPT + "\n({bg:'" + toCssColor(background)
                 + "',fg:'" + toCssColor(foreground) + "',muted:'" + toCssColor(UIUtil.getContextHelpForeground())
-                + "',link:'" + toCssColor(link) + "',border:'" + toCssColor(border) + "',card:'" + toCssColor(card) + "'}, " + preview + ");"
+                + "',link:'" + toCssColor(link) + "',border:'" + toCssColor(border) + "',card:'" + toCssColor(card) + "'}, " + preview
+                + ", " + FEISHU_READING_SCRIPT + ", " + IMAGE_PREVIEW_SCRIPT + ");"
                 : "window.__happyuAgentReading?.dispose();";
         return CONTENT_MODE_SCRIPT + "\n('" + escapeJavaScript(css) + "', " + imagesBlocked + ");\n" + reader;
     }
