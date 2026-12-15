@@ -5,6 +5,7 @@ import com.happyu.state.HappyuTabsState;
 import com.happyu.settings.HappyuSettings;
 import com.happyu.action.SleepHappyuTabAction;
 import com.happyu.ui.HappyuAgentPanel;
+import com.happyu.qq.HappyuQqPanel;
 
 import com.intellij.openapi.actionSystem.AnAction;
 import com.intellij.openapi.actionSystem.ActionPlaces;
@@ -89,6 +90,56 @@ public final class HappyuToolWindowFactoryTest extends LightPlatformTestCase {
         assertTrue(hasButton(second.getComponent(), "Images On"));
     }
 
+    public void testQqEntryUsesOneIndependentTabAndDoesNotPersistItAsAWebPage() {
+        titleActions.get(3).actionPerformed(TestActionEvent.createTestEvent());
+        Content qq = manager.getSelectedContent(); assertNotNull(qq); assertEquals("QQ", qq.getDisplayName());
+        assertNull(HappyuToolWindowFactory.getBrowserPanel(qq));
+        assertEquals(1, savedTabs().tabs.size()); assertFalse(HappyuToolWindowFactory.canSleepTab(qq));
+        titleActions.get(3).actionPerformed(TestActionEvent.createTestEvent()); assertEquals(2, manager.getContentCount()); assertSame(qq, manager.getSelectedContent());
+    }
+
+    public void testBrowserSelectionAndUpdatesUseBrowserIndicesWhenQqIsBetweenTabs() {
+        titleActions.get(3).actionPerformed(TestActionEvent.createTestEvent());
+        titleActions.get(0).actionPerformed(TestActionEvent.createTestEvent());
+        assertEquals(3, manager.getContentCount()); assertEquals(2, savedTabs().tabs.size()); assertEquals(1, savedTabs().selectedIndex);
+        HappyuBrowserPanel browser = HappyuToolWindowFactory.getBrowserPanel(manager.getSelectedContent()); assertNotNull(browser);
+        browser.toggleImages(); assertFalse(savedTabs().tabs.get(1).imagesBlocked); assertTrue(savedTabs().tabs.get(0).imagesBlocked);
+        manager.setSelectedContent(manager.getContent(0)); assertEquals(0, savedTabs().selectedIndex);
+        manager.setSelectedContent(manager.getContent(2)); assertEquals(1, savedTabs().selectedIndex);
+    }
+
+    public void testAgentPanelToggleAlsoUpdatesQqAndItsHideButtonUpdatesAllTabs() {
+        titleActions.get(3).actionPerformed(TestActionEvent.createTestEvent());
+        Content qq = manager.getSelectedContent();
+        assertNull(agentPanel(1));
+        ToggleAction toggle = (ToggleAction) titleActions.get(1);
+        toggle.setSelected(TestActionEvent.createTestEvent(), true);
+        HappyuAgentPanel original = agentPanel(1);
+        assertNotNull(original); assertTrue(original.isVisible()); assertTrue(agentPanel(0).isVisible());
+        manager.setSelectedContent(manager.getContent(0)); manager.setSelectedContent(qq);
+        assertSame(original, agentPanel(1));
+        toggle.setSelected(TestActionEvent.createTestEvent(), false);
+        assertFalse(original.isVisible());
+        toggle.setSelected(TestActionEvent.createTestEvent(), true);
+        assertSame(original, agentPanel(1)); assertTrue(original.isVisible());
+        JButton hide = findButton(original, "Hide Agent Panel"); assertNotNull(hide); hide.doClick();
+        assertFalse(getProject().getService(HappyuSettings.class).getState().agentPanelVisible);
+        assertFalse(original.isVisible()); assertFalse(agentPanel(0).isVisible());
+    }
+
+    public void testQqCreatedWithAgentPanelEnabledKeepsItWhenPageContentIsReplaced() {
+        ((ToggleAction) titleActions.get(1)).setSelected(TestActionEvent.createTestEvent(), true);
+        titleActions.get(3).actionPerformed(TestActionEvent.createTestEvent());
+        HappyuAgentPanel original = agentPanel(1);
+        assertNotNull(original); assertTrue(original.isVisible());
+        JPanel root = (JPanel) manager.getSelectedContent().getComponent();
+        Component page = ((BorderLayout) root.getLayout()).getLayoutComponent(BorderLayout.CENTER);
+        ((HappyuQqPanel) manager.getSelectedContent().getDisposer()).ensureBrowserCreated();
+        assertSame(page, ((BorderLayout) root.getLayout()).getLayoutComponent(BorderLayout.CENTER));
+        assertSame(original, agentPanel(1)); assertTrue(original.isVisible());
+        assertNotNull(findButton((Container) page, "QQ 连接设置"));
+    }
+
     public void testAgentPanelToggleUpdatesRestoredTabsWithoutStartingBackgroundBrowsers() {
         HappyuTabsState.Snapshot saved = savedTabs();
         saved.tabs = List.of(new HappyuTabsState.Tab(), new HappyuTabsState.Tab());
@@ -114,7 +165,7 @@ public final class HappyuToolWindowFactoryTest extends LightPlatformTestCase {
     }
 
     private HappyuAgentPanel agentPanel(int index) {
-        JPanel root = (JPanel) panel(index).getComponent();
+        JPanel root = (JPanel) manager.getContent(index).getComponent();
         return (HappyuAgentPanel) ((BorderLayout) root.getLayout()).getLayoutComponent(BorderLayout.SOUTH);
     }
 
@@ -487,5 +538,16 @@ public final class HappyuToolWindowFactoryTest extends LightPlatformTestCase {
             if (child instanceof Container container && hasButton(container, name)) return true;
         }
         return false;
+    }
+
+    private static JButton findButton(Container parent, String name) {
+        for (Component child : parent.getComponents()) {
+            if (child instanceof JButton button && name.equals(button.getAccessibleContext().getAccessibleName())) return button;
+            if (child instanceof Container container) {
+                JButton button = findButton(container, name);
+                if (button != null) return button;
+            }
+        }
+        return null;
     }
 }

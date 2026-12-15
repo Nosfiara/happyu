@@ -16,6 +16,7 @@ import javax.swing.JPanel;
 import javax.swing.JPopupMenu;
 import javax.swing.JTextArea;
 import javax.swing.KeyStroke;
+import javax.swing.SwingUtilities;
 import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
 import javax.swing.text.DefaultEditorKit;
@@ -34,9 +35,12 @@ import java.awt.event.InputEvent;
 import java.awt.event.KeyEvent;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
+import java.util.LinkedHashMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.Function;
 
 /**
- * A local-only composer: no browser, model client, background tasks or persisted messages.
+ * Agent-style composer. Without a sender it retains the local demonstration behavior.
  */
 public final class HappyuAgentPanel extends JPanel {
     private final JPanel card;
@@ -45,12 +49,26 @@ public final class HappyuAgentPanel extends JPanel {
     private final JButton send = iconButton("send.svg", "Send locally");
     private final JButton mode = textButton("全自动", "bolt.svg");
     private final JButton model = textButton("GPT-6.1-Sol high", "agent.svg");
+    private final JBLabel context = new JBLabel(" 文件上下文 ");
+    private final Function<String, CompletableFuture<Void>> sender;
+    private final LinkedHashMap<String, Draft> drafts = new LinkedHashMap<>();
+    private Draft draft = new Draft();
+    private String target = "";
+    private String recipient = "";
+    private boolean sendAvailable;
+    private boolean sending;
+    private boolean restoringDraft;
     private Color outline;
     private Color muted;
     private int panelHeight = JBUI.scale(168);
 
     public HappyuAgentPanel(Runnable hide) {
+        this(hide, null);
+    }
+
+    public HappyuAgentPanel(Runnable hide, Function<String, CompletableFuture<Void>> sender) {
         super(new BorderLayout());
+        this.sender = sender;
         setBorder(JBUI.Borders.empty(0, 8, 8, 8));
         getAccessibleContext().setAccessibleName("Agent conversation panel");
         JPanel grip = new JPanel() {
@@ -114,14 +132,19 @@ public final class HappyuAgentPanel extends JPanel {
         JPanel header = row();
         JButton attach = iconButton("attach.svg", "引用文件");
         attach.addActionListener(event -> insertReference());
+        if (sender != null) { attach.setEnabled(false); attach.setToolTipText("当前支持发送文本消息"); }
         header.add(attach);
         header.add(new JBLabel("40%", IconLoader.getIcon("/icons/context.svg", getClass()), JBLabel.LEFT));
-        JBLabel context = new JBLabel(" 文件上下文 ");
         context.setBorder(BorderFactory.createDashedBorder(UIUtil.getContextHelpForeground()));
-        header.add(context);
+        if (sender == null) header.add(context);
         JPanel top = new JPanel(new BorderLayout());
         top.setOpaque(false);
-        top.add(header, BorderLayout.CENTER);
+        if (sender == null) top.add(header, BorderLayout.CENTER);
+        else {
+            top.add(header, BorderLayout.WEST);
+            top.add(context, BorderLayout.CENTER);
+            context.getAccessibleContext().setAccessibleName("QQ send target");
+        }
         JButton collapse = iconButton("chevron-down.svg", "Hide Agent Panel");
         collapse.addActionListener(event -> hide.run());
         top.add(collapse, BorderLayout.EAST);
@@ -135,14 +158,15 @@ public final class HappyuAgentPanel extends JPanel {
                 graphics.setFont(getFont());
                 graphics.setColor(muted);
                 FontMetrics metrics = graphics.getFontMetrics();
-                String hint = "@引用文件，#唤起智能体，输入提示词，Enter 发送";
+                String hint = sender == null ? "@引用文件，#唤起智能体，输入提示词，Enter 发送"
+                        : "输入消息，Enter 发送，Shift+Enter 换行";
                 int x = getInsets().left;
                 int y = getInsets().top + metrics.getAscent();
                 if (metrics.stringWidth(hint) <= getWidth() - x - getInsets().right) {
                     graphics.drawString(hint, x, y);
                 } else {
-                    graphics.drawString("@引用文件，#唤起智能体", x, y);
-                    graphics.drawString("输入提示词，Enter 发送", x, y + metrics.getHeight());
+                    graphics.drawString(sender == null ? "@引用文件，#唤起智能体" : "输入消息，Enter 发送", x, y);
+                    graphics.drawString(sender == null ? "输入提示词，Enter 发送" : "Shift+Enter 换行", x, y + metrics.getHeight());
                 }
             }
         };
@@ -151,6 +175,7 @@ public final class HappyuAgentPanel extends JPanel {
         prompt.setFont(UIUtil.getLabelFont());
         prompt.setBorder(JBUI.Borders.empty(3, 0));
         prompt.setOpaque(false);
+        if (sender != null) prompt.setEditable(false);
         prompt.getAccessibleContext().setAccessibleName("Agent prompt");
         JBScrollPane scroll = new JBScrollPane(prompt);
         scroll.setBorder(JBUI.Borders.empty());
@@ -177,8 +202,14 @@ public final class HappyuAgentPanel extends JPanel {
         footer.add(left, BorderLayout.WEST);
         footer.add(model, BorderLayout.CENTER);
         footer.add(send, BorderLayout.EAST);
-        choices(mode, "全自动", "只读", "询问");
-        choices(model, "GPT-6.1-Sol high", "GPT-6.1-Sol", "Auto");
+        if (sender == null) {
+            choices(mode, "全自动", "只读", "询问");
+            choices(model, "GPT-6.1-Sol high", "GPT-6.1-Sol", "Auto");
+        } else {
+            mode.setText("文本消息"); mode.setEnabled(false);
+            model.setText("QQ · 未连接"); model.setEnabled(false);
+            context.setText(" 选择 QQ 会话 ");
+        }
         JPanel bottom = new JPanel(new BorderLayout(0, JBUI.scale(3)));
         bottom.setOpaque(false);
         status.setVisible(false);
@@ -186,7 +217,8 @@ public final class HappyuAgentPanel extends JPanel {
         bottom.add(footer, BorderLayout.SOUTH);
         card.add(bottom, BorderLayout.SOUTH);
         send.setEnabled(false);
-        send.setToolTipText("发送（本地演示，不连接模型）");
+        send.setToolTipText(sender == null ? "发送（本地演示，不连接模型）" : "请先连接并选择 QQ 会话");
+        if (sender != null) send.getAccessibleContext().setAccessibleName("Send QQ message");
         send.addActionListener(event -> submit());
         prompt.getDocument().addDocumentListener(new DocumentListener() {
             @Override
@@ -205,7 +237,12 @@ public final class HappyuAgentPanel extends JPanel {
             }
 
             private void update() {
-                send.setEnabled(!prompt.getText().isBlank());
+                if (sender != null && !restoringDraft) {
+                    draft.text = prompt.getText(); draft.revision++;
+                    if (!draft.pending) draft.status = "";
+                    showSendStatus();
+                }
+                updateSendButton();
             }
         });
         prompt.getInputMap().put(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0), "happyu.agent.send");
@@ -227,11 +264,81 @@ public final class HappyuAgentPanel extends JPanel {
 
     private void submit() {
         if (prompt.getText().isBlank()) return;
+        if (sender != null) {
+            if (!sendAvailable || sending || target.isEmpty()) return;
+            if (prompt.getText().length() > 5000) {
+                draft.status = "单条消息最多 5000 个字符，请缩短后发送。"; showSendStatus(); return;
+            }
+            Draft submitted = draft;
+            long revision = submitted.revision;
+            String name = recipient;
+            sending = true; submitted.pending = true; submitted.status = "正在发送至 " + name + "…";
+            showSendStatus(); updateSendButton();
+            CompletableFuture<Void> result;
+            try { result = sender.apply(submitted.text); }
+            catch (RuntimeException error) { result = CompletableFuture.failedFuture(error); }
+            result.whenComplete((ignored, error) -> {
+                Runnable complete = () -> {
+                    sending = false; submitted.pending = false;
+                    if (error == null) {
+                        if (submitted.revision == revision) submitted.text = "";
+                        submitted.status = "已发送至 " + name;
+                    } else submitted.status = "发送未确认，草稿已保留；请先检查 QQ 会话再重试。";
+                    if (draft == submitted) { restoreDraft(); showSendStatus(); }
+                    updateSendButton();
+                };
+                if (SwingUtilities.isEventDispatchThread()) complete.run(); else SwingUtilities.invokeLater(complete);
+            });
+            return;
+        }
         prompt.setText("");
         status.setText("已收到，正在分析项目结构…");
         status.setVisible(true);
         revalidate();
         prompt.requestFocusInWindow();
+    }
+
+    /** Called on the EDT with the conversation currently displayed in the QQ view. */
+    public void setSendTarget(String identity, String label, boolean available) {
+        if (sender == null) return;
+        if (!target.equals(identity)) {
+            target = identity;
+            draft = drafts.computeIfAbsent(identity, ignored -> new Draft());
+            restoreDraft();
+            while (drafts.size() > 100) {
+                String remove = drafts.entrySet().stream().filter(e -> e.getValue() != draft && !e.getValue().pending)
+                        .map(java.util.Map.Entry::getKey).findFirst().orElse(null);
+                if (remove == null) break;
+                drafts.remove(remove);
+            }
+        }
+        recipient = label; sendAvailable = available && !identity.isEmpty();
+        prompt.setEditable(!identity.isEmpty());
+        String shortName = label.length() > 24 ? label.substring(0, 24) + "…" : label;
+        context.setText(identity.isEmpty() ? " 选择 QQ 会话 " : " 发送至 · " + shortName + " ");
+        context.setToolTipText(label);
+        model.setText(sendAvailable ? "QQ · 已连接" : "QQ · 暂不可发送");
+        showSendStatus(); updateSendButton();
+    }
+
+    private void restoreDraft() {
+        if (prompt.getText().equals(draft.text)) return;
+        restoringDraft = true;
+        try { prompt.setText(draft.text); } finally { restoringDraft = false; }
+    }
+    private void showSendStatus() {
+        status.setText(draft.status); status.setToolTipText(draft.status);
+        status.setVisible(!draft.status.isEmpty()); revalidate();
+    }
+    private void updateSendButton() {
+        send.setEnabled(!prompt.getText().isBlank() && (sender == null || sendAvailable && !sending));
+        if (sender != null) send.setToolTipText(sending ? "正在发送消息…" : sendAvailable ? "发送至 " + recipient + "（Enter）" : "请先连接并选择 QQ 会话");
+    }
+    private static final class Draft {
+        String text = "";
+        String status = "";
+        long revision;
+        boolean pending;
     }
 
     private static JPanel row() {

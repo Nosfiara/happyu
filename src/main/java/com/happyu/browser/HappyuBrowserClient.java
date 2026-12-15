@@ -15,7 +15,7 @@ public final class HappyuBrowserClient implements Disposable {
     private JBCefClient client;
     private boolean disposed;
 
-    synchronized JBCefBrowser createBrowser(String url) {
+    public synchronized JBCefBrowser createBrowser(String url) {
         if (disposed) throw new IllegalStateException("happyu browser client is disposed");
         if (client == null) {
             client = JBCefApp.getInstance().createClient();

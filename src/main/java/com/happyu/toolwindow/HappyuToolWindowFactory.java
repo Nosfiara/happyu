@@ -3,6 +3,7 @@ package com.happyu.toolwindow;
 import com.happyu.browser.HappyuBrowserPanel;
 import com.happyu.state.HappyuTabsState;
 import com.happyu.settings.HappyuSettings;
+import com.happyu.qq.HappyuQqPanel;
 import com.intellij.icons.AllIcons;
 import com.intellij.openapi.actionSystem.AnActionEvent;
 import com.intellij.openapi.actionSystem.PlatformDataKeys;
@@ -35,6 +36,7 @@ import java.util.function.Consumer;
 public final class HappyuToolWindowFactory implements ToolWindowFactory, DumbAware {
     private static final String ID = "happyu";
     private static final Key<HappyuBrowserPanel> BROWSER_KEY = Key.create("happyu.browser.panel");
+    private static final Key<HappyuQqPanel> QQ_KEY = Key.create("happyu.qq.panel");
 
     @Override
     public void createToolWindowContent(@NotNull Project project, @NotNull ToolWindow toolWindow) {
@@ -94,6 +96,8 @@ public final class HappyuToolWindowFactory implements ToolWindowFactory, DumbAwa
             public void setSelected(@NotNull AnActionEvent event, boolean selected) {
                 project.getService(HappyuSettings.class).setAgentReadingMode(selected);
             }
+        }, new DumbAwareAction("QQ Messages", "Open QQ messages through local OneBot", AllIcons.Toolwindows.ToolWindowMessages) {
+            @Override public void actionPerformed(@NotNull AnActionEvent event) { addQqTab(project, toolWindow); }
         }));
         if (saved.initialized) {
             for (HappyuTabsState.Tab tab : saved.tabs) addTab(project, toolWindow, tab, false);
@@ -136,6 +140,18 @@ public final class HappyuToolWindowFactory implements ToolWindowFactory, DumbAwa
 
     private static void addTab(Project project, ToolWindow toolWindow, String url) {
         addTab(project, toolWindow, new HappyuTabsState.Tab(url, "New Tab", true), true);
+    }
+
+    private static void addQqTab(Project project, ToolWindow toolWindow) {
+        if (project.isDisposed()) return;
+        ContentManager manager = toolWindow.getContentManager();
+        for (Content content : manager.getContents()) if (content.getUserData(QQ_KEY) != null) {
+            manager.setSelectedContent(content, true); return;
+        }
+        HappyuQqPanel panel = new HappyuQqPanel(project, url -> addTab(project, toolWindow, url));
+        Content content = manager.getFactory().createContent(panel.getComponent(), "QQ", false);
+        content.setDescription("QQ"); content.putUserData(QQ_KEY, panel); content.setCloseable(true); content.setDisposer(panel);
+        manager.addContent(content); manager.setSelectedContent(content, true);
     }
 
     private static void addTab(Project project, ToolWindow toolWindow, HappyuTabsState.Tab tab, boolean select) {
@@ -213,6 +229,9 @@ public final class HappyuToolWindowFactory implements ToolWindowFactory, DumbAwa
         Content selected = manager.getSelectedContent();
         HappyuBrowserPanel panel = selected == null ? null : selected.getUserData(BROWSER_KEY);
         if (panel != null) panel.ensureBrowserCreated();
+        for (Content content : manager.getContents()) {
+            HappyuQqPanel qq = content.getUserData(QQ_KEY); if (qq != null) qq.setActive(content == selected);
+        }
     }
 
     private static void saveTabs(Project project, ContentManager manager) {
@@ -232,7 +251,7 @@ public final class HappyuToolWindowFactory implements ToolWindowFactory, DumbAwa
 
     private static void saveTab(Project project, ContentManager manager, Content content) {
         if (project.isDisposed() || manager.isDisposed()) return;
-        int index = manager.getIndexOfContent(content);
+        int index = browserIndex(manager, content);
         HappyuBrowserPanel panel = content.getUserData(BROWSER_KEY);
         if (index >= 0 && panel != null) {
             project.getService(HappyuTabsState.class).updateTab(index,
@@ -243,7 +262,16 @@ public final class HappyuToolWindowFactory implements ToolWindowFactory, DumbAwa
     private static void saveSelection(Project project, ContentManager manager) {
         if (project.isDisposed() || manager.isDisposed()) return;
         Content selected = manager.getSelectedContent();
-        project.getService(HappyuTabsState.class).updateSelection(
-                selected == null ? -1 : manager.getIndexOfContent(selected));
+        if (selected != null && selected.getUserData(BROWSER_KEY) != null)
+            project.getService(HappyuTabsState.class).updateSelection(browserIndex(manager, selected));
+    }
+
+    private static int browserIndex(ContentManager manager, Content target) {
+        int index = 0;
+        for (Content content : manager.getContents()) {
+            if (content == target) return content.getUserData(BROWSER_KEY) == null ? -1 : index;
+            if (content.getUserData(BROWSER_KEY) != null) index++;
+        }
+        return -1;
     }
 }
