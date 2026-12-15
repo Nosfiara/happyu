@@ -167,6 +167,298 @@ test('new messages preserve a historical reading position and announce unread me
  assert.equal(await r.locator('.latest').textContent(),'回到最新消息');
 });
 
+for(const cancel of ['switch','history','scroll up','dispose'])test(`a pending latest jump releases its timers on ${cancel}`,async t=>{
+ const page=await fixture(t),r=root(page);await page.clock.install();
+ await page.evaluate(()=>{
+  const tip=document.createElement('div');tip.className='messageTip__toNewestTip messageTip__toNewestTip--down';
+  document.querySelector('.messageList').after(tip);
+ });await page.clock.runFor(200);await r.locator('.latest').click();
+ assert.equal(await r.locator('.latest').isDisabled(),true);
+ await page.evaluate(()=>window.disposedReader=__happyuAgentReading);
+ if(cancel==='switch')await r.locator('select').selectOption('beta');
+ else if(cancel==='history')await r.locator('.history').click();
+ else if(cancel==='scroll up')await r.locator('.viewport').evaluate(n=>n.dispatchEvent(new WheelEvent('wheel',{deltaY:-20,bubbles:true})));
+ else await page.evaluate(()=>__happyuAgentReading.dispose());
+ await page.clock.runFor(11000);
+ const pending=await page.evaluate(()=>({load:disposedReader.latestLoad,timer:disposedReader.latestTimer,settle:disposedReader.latestSettleTimer}));
+ assert.deepEqual(pending,{load:null,timer:null,settle:null});
+ if(cancel!=='dispose')assert.ok(!(await r.locator('.status').textContent()).includes('最新消息尚未加载'));
+});
+
+test('latest ignores upward, hidden, unrelated and thread controls',async t=>{
+ const page=await fixture(t),r=root(page);await page.clock.install();
+ await page.evaluate(()=>{
+  window.wrongLatest=0;window.correctLatest=0;
+  const container=document.querySelector('.messageList').parentElement;
+  for(const cls of ['messageTip__toNewestTip messageTip__toNewestTip--up','messageTip__toNewestTip messageTip__toNewestTip--fadeOut',
+   'messageTip__toNewestTip messageTip__toNewestTip--hidden','messageTip__countTip--top']){
+   const n=document.createElement('div');n.className=cls;n.onclick=()=>wrongLatest++;container.append(n);
+  }
+  for(const cls of ['chatThreads','threadMessagesModal']){
+   const n=document.createElement('div');n.className=cls;n.innerHTML='<div class="messageTip__toNewestTip"></div>';
+   n.firstChild.onclick=()=>wrongLatest++;container.append(n);
+  }
+  const other=document.createElement('div');other.className='messageTip__toNewestTip';other.onclick=()=>wrongLatest++;document.body.append(other);
+  const valid=document.createElement('div');valid.className='messageTip__toNewestTip messageTip__toNewestTip--down';
+  valid.onclick=()=>{correctLatest++;fakeFeishu.append(100);valid.remove();};container.append(valid);
+ });await page.clock.runFor(200);await r.locator('.latest').click();await page.clock.runFor(800);
+ assert.equal(await page.evaluate(()=>wrongLatest),0);assert.equal(await page.evaluate(()=>correctLatest),1);
+ assert.equal(await r.locator('.message').last().getAttribute('data-message-id'),'alpha-100');
+ assert.equal(await r.locator('.latest').isDisabled(),false);
+});
+
+test('latest activates the native jump across unloaded history and follows a rebuilt scroller after the response',async t=>{
+ const page=await fixture(t),r=root(page);await page.clock.install();
+ await page.evaluate(()=>{
+  __happyuAgentReading.viewport.scrollTop=500;
+  const tip=document.createElement('div');tip.className='messageTip__toNewestTip messageTip__toNewestTip--down';
+  document.querySelector('.messageList').after(tip);window.latestRequests=0;
+  tip.onclick=()=>{latestRequests++;setTimeout(()=>{
+   const old=document.querySelector('.messageList .scroller'),next=old.cloneNode(false);
+   next.innerHTML='<div class="list_items">'+Array.from({length:20},(_,i)=>fakeFeishu.message('alpha',80+i)).join('')+'</div>';
+   old.replaceWith(next);tip.remove();
+  },900);};
+ });await page.clock.runFor(200);
+ await r.locator('.latest').click();await page.clock.runFor(300);
+ assert.equal(await page.evaluate(()=>latestRequests),1,'scrolling the loaded history is not a native jump');
+ assert.equal(await r.locator('.latest').isDisabled(),true);
+ await page.clock.runFor(1500);
+ assert.equal(await r.locator('.message').last().getAttribute('data-message-id'),'alpha-99');
+ assert.ok(await page.evaluate(()=>{const s=__happyuAgentReading,n=document.querySelector('.messageList .scroller');
+  return s.viewport.scrollHeight-s.viewport.clientHeight-s.viewport.scrollTop<2&&n.scrollHeight-n.clientHeight-n.scrollTop<2;}));
+ assert.equal(await r.locator('.latest').isDisabled(),false);
+ assert.equal(await page.evaluate(()=>fakeFeishu.sends),0);
+});
+
+for(const action of ['scroll','delayed scroll','rebuild','rebuild scroller'])test(`latest completes when the native action keeps the same message IDs (${action})`,async t=>{
+ const page=await fixture(t),r=root(page);await page.clock.install();
+ await page.evaluate(action=>{
+  __happyuAgentReading.viewport.scrollTop=500;
+  document.querySelector('.messageList .scroller').scrollTop=200;
+  const tip=document.createElement('div');tip.className='messageTip__countTip--bottom';tip.textContent='7 条新消息';
+  document.querySelector('.messageList').after(tip);window.nativeLatestDone=false;
+  tip.onclick=()=>{
+   tip.remove();
+   const complete=()=>{
+    const scroll=document.querySelector('.messageList .scroller');
+    if(action==='rebuild')fakeFeishu.render('alpha',10,30);
+    else if(action==='rebuild scroller')scroll.replaceWith(scroll.cloneNode(true));
+    else scroll.scrollTop=scroll.scrollHeight;
+    nativeLatestDone=true;
+   };
+   if(action==='scroll')complete();else setTimeout(complete,1200);
+  };
+ },action);await page.clock.runFor(200);
+ const before=await r.locator('.message').evaluateAll(nodes=>nodes.map(n=>n.dataset.messageId));
+ await r.locator('.latest').click();
+ if(action!=='scroll'){
+  await page.clock.runFor(700);
+  assert.equal(await r.locator('.latest').isDisabled(),true,'hiding the shortcut is not completion');
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.conversations.get('alpha').unread),7);
+ }
+ for(let i=0;i<4;i++){await page.clock.runFor(600);await page.waitForTimeout(20);}
+ assert.equal(await page.evaluate(()=>nativeLatestDone),true);
+ assert.deepEqual(await r.locator('.message').evaluateAll(nodes=>nodes.map(n=>n.dataset.messageId)),before);
+ assert.equal(await r.locator('.latest').isDisabled(),false,'a completed native action does not require new message IDs');
+ assert.equal(await page.evaluate(()=>__happyuAgentReading.conversations.get('alpha').unread),0);
+ assert.ok(await page.evaluate(()=>{const s=__happyuAgentReading,n=document.querySelector('.messageList .scroller');
+  return s.viewport.scrollHeight-s.viewport.clientHeight-s.viewport.scrollTop<2&&n.scrollHeight-n.clientHeight-n.scrollTop<2;}));
+ await page.clock.runFor(11000);
+ assert.equal(await r.locator('.status').textContent(),'');
+});
+
+for(const returns of [true,false])test(`hiding the native latest shortcut before its response keeps unread pending (${returns?'delayed response':'timeout'})`,async t=>{
+ const page=await fixture(t),r=root(page);await page.clock.install();
+ await page.evaluate(returns=>{
+  __happyuAgentReading.viewport.scrollTop=500;
+  document.querySelector('.messageList .scroller').scrollTop=200;
+  const tip=document.createElement('div');tip.className='messageTip__countTip--bottom';tip.textContent='7 条新消息';
+  document.querySelector('.messageList').after(tip);
+  tip.onclick=()=>{
+   tip.remove();
+   // Scrolling the old virtual window can unmount rows before the requested messages arrive.
+   setTimeout(()=>[...document.querySelector('.list_items').children].slice(0,5).forEach(n=>n.remove()),200);
+   if(returns)setTimeout(()=>fakeFeishu.render('alpha',80,100),1800);
+  };
+ },returns);await page.clock.runFor(200);
+ assert.ok(await page.evaluate(()=>{const n=document.querySelector('.messageList .scroller');return n.scrollHeight-n.clientHeight-n.scrollTop>100;}));
+ await r.locator('.latest').click();await page.clock.runFor(1100);
+ assert.equal(await r.locator('.latest').isDisabled(),true,'hiding the shortcut and reaching the old bottom do not finish its request');
+ assert.equal(await page.evaluate(()=>__happyuAgentReading.conversations.get('alpha').unread),7);
+ if(returns){
+  await page.clock.runFor(1800);
+  assert.equal(await r.locator('.message').last().getAttribute('data-message-id'),'alpha-99');
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.conversations.get('alpha').unread),0);
+  assert.equal(await r.locator('.status').textContent(),'');
+ }else{
+  await page.clock.runFor(10000);
+  assert.match(await r.locator('.status').textContent(),/最新消息.*重试/);
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.conversations.get('alpha').unread),7);
+ }
+ assert.equal(await r.locator('.latest').isDisabled(),false);
+});
+
+test('latest keeps seeking the native end as asynchronously loaded pages extend it',async t=>{
+ const page=await fixture(t),r=root(page);await page.clock.install();
+ await page.evaluate(()=>{
+  __happyuAgentReading.viewport.scrollTop=500;window.newerPages=0;let pending=false;
+  const n=document.querySelector('.messageList .scroller');
+  n.addEventListener('scroll',()=>{
+   if(n.scrollHeight-n.clientHeight-n.scrollTop>2||pending||newerPages===3)return;
+   pending=true;setTimeout(()=>{
+    const start=30+newerPages*10;newerPages++;
+    document.querySelector('.list_items').insertAdjacentHTML('beforeend',Array.from({length:10},(_,i)=>fakeFeishu.message('alpha',start+i)).join(''));
+    pending=false;
+   },700);
+  });
+ });await page.clock.runFor(200);
+ await r.locator('.latest').click();
+ for(let i=0;i<5;i++){await page.clock.runFor(1000);await page.waitForTimeout(25);}
+ assert.equal(await page.evaluate(()=>newerPages),3);
+ assert.equal(await r.locator('.message').last().getAttribute('data-message-id'),'alpha-59');
+ assert.ok(await page.evaluate(()=>{const v=__happyuAgentReading.viewport;return v.scrollHeight-v.clientHeight-v.scrollTop<2;}));
+});
+
+test('a native latest request times out without acknowledging unread messages and can be retried',async t=>{
+ const page=await fixture(t),r=root(page);await page.clock.install();
+ await page.evaluate(()=>{
+  __happyuAgentReading.viewport.scrollTop=500;
+  const tip=document.createElement('div');tip.className='messageTip__countTip--bottom';tip.textContent='7 条新消息';
+  document.querySelector('.messageList').after(tip);window.latestRequests=0;
+  tip.onclick=()=>{latestRequests++;if(latestRequests===2)setTimeout(()=>{fakeFeishu.append(100);tip.remove();},300);};
+ });await page.clock.runFor(200);
+ await r.locator('.latest').click();await page.clock.runFor(10500);
+ assert.equal(await r.locator('.latest').isDisabled(),false);
+ assert.match(await r.locator('.status').textContent(),/最新消息.*重试/);
+ assert.equal(await page.evaluate(()=>__happyuAgentReading.conversations.get('alpha').unread),7);
+ await r.locator('.latest').click();await page.clock.runFor(1400);
+ assert.equal(await r.locator('.message').last().getAttribute('data-message-id'),'alpha-100');
+ assert.equal(await r.locator('.status').textContent(),'');
+ assert.equal(await r.locator('.latest').textContent(),'回到最新消息');
+});
+
+test('a transiently empty native list cannot finish the latest jump before the final rows arrive',async t=>{
+ const page=await fixture(t),r=root(page);await page.clock.install();
+ await page.evaluate(()=>{
+  const tip=document.createElement('div');tip.className='messageTip__toNewestTip messageTip__toNewestTip--down';
+  document.querySelector('.messageList').after(tip);
+  tip.onclick=()=>{
+   fakeFeishu.append(90);tip.remove();
+   setTimeout(()=>document.querySelector('.list_items').replaceChildren(),200);
+   setTimeout(()=>fakeFeishu.render('alpha',100,120),900);
+  };
+ });await page.clock.runFor(200);await r.locator('.latest').click();await page.clock.runFor(700);
+ assert.equal(await r.locator('.latest').isDisabled(),true);
+ await page.clock.runFor(1200);
+ assert.equal(await r.locator('.message').last().getAttribute('data-message-id'),'alpha-119');
+ assert.equal(await r.locator('.latest').isDisabled(),false);
+});
+
+test('jumping to latest keeps the new tail when the historical cache is already full',async t=>{
+ const setup=`<script>
+ fakeFeishu.render('alpha',0,1000);document.querySelector('.messageList .scroller').scrollTop=1000000;
+ const tip=document.createElement('div');tip.className='messageTip__toNewestTip messageTip__toNewestTip--down';
+ document.querySelector('.messageList').after(tip);
+ tip.onclick=()=>setTimeout(()=>{fakeFeishu.render('alpha',2000,2020);tip.remove();},300);
+ </script>`;
+ const page=await fixture(t,html+setup),r=root(page);await page.clock.install();
+ await page.evaluate(()=>__happyuAgentReading.viewport.scrollTop=500);await page.clock.runFor(100);
+ await r.locator('.latest').click();await page.clock.runFor(1200);
+ assert.equal(await r.locator('.message').last().getAttribute('data-message-id'),'alpha-2019');
+ assert.ok(await r.locator('.message').count()<=1000);
+ assert.ok(await page.evaluate(()=>{const v=__happyuAgentReading.viewport;return v.scrollHeight-v.clientHeight-v.scrollTop<2;}));
+ assert.equal(await r.locator('.latest').isDisabled(),false);
+});
+
+test('downward loading fetches one native page and preserves the reader anchor instead of jumping to latest',async t=>{
+ const page=await fixture(t),r=root(page);await page.clock.install();
+ await page.evaluate(()=>{
+  __happyuAgentReading.viewport.scrollTop=500;
+  document.querySelector('.list_items').insertAdjacentHTML('beforeend','<div id="virtual-tail" style="height:10000px"></div>');
+  document.querySelector('.messageList').insertAdjacentHTML('afterend','<div class="messageTip__countTip--bottom">7 条新消息</div>');
+ });await page.clock.runFor(250);
+ await page.evaluate(()=>{
+  const s=__happyuAgentReading;
+  s.viewport.scrollTop=s.viewport.scrollHeight-s.viewport.clientHeight-20;
+ });await page.clock.runFor(60);
+ const before=await position(page);
+ const nativeBefore=await page.evaluate(()=>{
+  const n=document.querySelector('.messageList .scroller');
+  return {top:n.scrollTop,height:n.clientHeight,max:n.scrollHeight-n.clientHeight,tail:__happyuAgentReading.conversations.get('alpha').tail.nativeTop};
+ });
+ await r.locator('.viewport').evaluate(n=>n.dispatchEvent(new WheelEvent('wheel',{deltaY:30,bubbles:true})));
+ await page.clock.runFor(300);
+ const afterWheel=await position(page);
+ assert.equal(afterWheel.id,before.id);assert.ok(Math.abs(afterWheel.offset-before.offset)<2);
+ const nativeAfter=await page.evaluate(()=>document.querySelector('.messageList .scroller').scrollTop);
+ assert.ok(nativeAfter>nativeBefore.top&&nativeAfter<nativeBefore.max-1000,'load the adjacent page, never seek the native end');
+ assert.ok(nativeAfter<=Math.max(nativeBefore.top,nativeBefore.tail)+nativeBefore.height+2);
+ assert.equal(await r.locator('.latest').textContent(),'7 条新消息 ↓','loading must not acknowledge unread messages');
+ await page.evaluate(()=>{fakeFeishu.append(30);fakeFeishu.append(31);fakeFeishu.append(32);});await page.clock.runFor(300);
+ const afterLoad=await position(page);
+ assert.equal(afterLoad.id,before.id);assert.ok(Math.abs(afterLoad.offset-before.offset)<2);
+ assert.ok(await page.evaluate(()=>{const v=__happyuAgentReading.viewport;return v.scrollHeight-v.clientHeight-v.scrollTop>100;}));
+ assert.equal(await r.locator('.latest').textContent(),'7 条新消息 ↓');
+ await page.evaluate(()=>{
+  const tip=document.querySelector('.messageTip__countTip--bottom');
+  tip.onclick=()=>{fakeFeishu.append(40);tip.remove();document.querySelector('#virtual-tail').remove();};
+ });
+ await r.locator('.latest').click();await page.clock.runFor(800);
+ assert.ok(await page.evaluate(()=>{const v=__happyuAgentReading.viewport;return v.scrollHeight-v.clientHeight-v.scrollTop<2;}));
+ assert.equal(await r.locator('.latest').textContent(),'回到最新消息');
+});
+
+test('rapid downward gestures do not seek multiple native pages and late arrivals keep the old anchor',async t=>{
+ const page=await fixture(t),r=root(page);await page.clock.install();
+ await page.evaluate(()=>{
+  __happyuAgentReading.viewport.scrollTop=500;
+  document.querySelector('.list_items').insertAdjacentHTML('beforeend','<div style="height:10000px"></div>');
+  document.querySelector('.messageList').insertAdjacentHTML('afterend','<div class="messageTip__countTip--bottom">3 条新消息</div>');
+ });await page.clock.runFor(250);
+ await page.evaluate(()=>__happyuAgentReading.viewport.scrollTop=__happyuAgentReading.viewport.scrollHeight);await page.clock.runFor(60);
+ const before=await position(page),nativeBase=await page.evaluate(()=>Math.max(document.querySelector('.messageList .scroller').scrollTop,
+  __happyuAgentReading.conversations.get('alpha').tail.nativeTop));
+ await r.locator('.viewport').evaluate(n=>{for(let i=0;i<8;i++)n.dispatchEvent(new WheelEvent('wheel',{deltaY:20,bubbles:true}));});
+ await page.clock.runFor(1000);
+ assert.ok(await page.evaluate(top=>document.querySelector('.messageList .scroller').scrollTop-top<401,nativeBase));
+ await page.clock.runFor(8000);
+ await page.evaluate(()=>{fakeFeishu.append(30);fakeFeishu.append(31);});await page.clock.runFor(300);
+ const after=await position(page);
+ assert.equal(after.id,before.id);assert.ok(Math.abs(after.offset-before.offset)<2);
+ assert.equal(await r.locator('.latest').textContent(),'3 条新消息 ↓');
+});
+
+test('a downward wheel at the live end keeps automatic following enabled',async t=>{
+ const page=await fixture(t),r=root(page);await page.clock.install();
+ await r.locator('.viewport').evaluate(n=>n.dispatchEvent(new WheelEvent('wheel',{deltaY:30,bubbles:true})));
+ await page.clock.runFor(300);
+ await page.evaluate(()=>fakeFeishu.append(30));await page.clock.runFor(300);
+ assert.ok(await page.evaluate(()=>{const v=__happyuAgentReading.viewport;return v.scrollHeight-v.clientHeight-v.scrollTop<2;}));
+ assert.equal(await r.locator('.latest').textContent(),'回到最新消息');
+});
+
+test('native virtualization of already cached rows releases downward loading for the next page',async t=>{
+ const page=await fixture(t),r=root(page);await page.clock.install();
+ await page.evaluate(()=>{
+  __happyuAgentReading.viewport.scrollTop=500;
+  document.querySelector('.list_items').insertAdjacentHTML('beforeend','<div style="height:10000px"></div>');
+  document.querySelector('.messageList').insertAdjacentHTML('afterend','<div class="messageTip__countTip--bottom">7 条新消息</div>');
+ });await page.clock.runFor(250);
+ await page.evaluate(()=>__happyuAgentReading.viewport.scrollTop=__happyuAgentReading.viewport.scrollHeight);await page.clock.runFor(60);
+ const before=await position(page);
+ await r.locator('.viewport').evaluate(n=>n.dispatchEvent(new WheelEvent('wheel',{deltaY:30,bubbles:true})));
+ await page.clock.runFor(200);
+ await page.evaluate(()=>document.querySelector('#alpha-10').closest('.messageItem-wrapper').remove());await page.clock.runFor(300);
+ assert.equal(await page.evaluate(()=>__happyuAgentReading.newerLoad),null);
+ const nativeBefore=await page.evaluate(()=>document.querySelector('.messageList .scroller').scrollTop);
+ await r.locator('.viewport').evaluate(n=>n.dispatchEvent(new WheelEvent('wheel',{deltaY:30,bubbles:true})));
+ await page.clock.runFor(200);
+ assert.ok(await page.evaluate(top=>document.querySelector('.messageList .scroller').scrollTop>top,nativeBefore));
+ const after=await position(page);
+ assert.equal(after.id,before.id);assert.ok(Math.abs(after.offset-before.offset)<2);
+ assert.equal(await r.locator('.message').count(),20,'source virtualization retains cached messages');
+});
+
 for(const badges of [false,true])test(`cache eviction cannot count the same incoming message twice (${badges?'native ordinals':'positions only'})`,async t=>{
  const setup=`<script>
   fakeFeishu.render('alpha',0,1000);
@@ -234,7 +526,11 @@ test('native bottom unread totals take precedence, do not double count hydration
  assert.equal(await r.locator('.latest').textContent(),'7 条新消息 ↓','native total already includes newly mounted rows');
  await page.evaluate(()=>document.querySelector('#new-tip span').textContent='9 条新消息');await page.waitForTimeout(180);
  assert.equal(await r.locator('.latest').textContent(),'9 条新消息 ↓');
- await r.locator('.latest').click();await settled(page);
+ await page.evaluate(()=>document.querySelector('#new-tip').onclick=()=>{
+  fakeFeishu.append(32);document.querySelector('#new-tip').classList.add('messageTip__countTip--fadeOut');
+ });
+ await r.locator('.latest').click();await page.waitForFunction(()=>!__happyuAgentReading.latestLoad);await settled(page);
+ await page.evaluate(()=>document.querySelector('#new-tip').classList.remove('messageTip__countTip--fadeOut'));
  await page.evaluate(()=>{__happyuAgentReading.viewport.scrollTop=500;__happyuAgentReading.requestRefresh();});await settled(page);
  assert.equal(await r.locator('.latest').textContent(),'回到最新消息','stale native count cannot resurrect acknowledged messages');
  await page.evaluate(()=>document.querySelector('#new-tip span').textContent='10 条新消息');await page.waitForTimeout(180);
@@ -328,9 +624,14 @@ test('quoted replies show the relationship and locate a unique cached original w
   +'<div class="referencePreviewTitle__message">alpha 消息 12</div></div>')));
  await r.locator('.quote').waitFor();
  assert.match(await r.locator('.quote').textContent(),/回复 成员甲.*alpha 消息 12/s);
+ await r.locator('.latest').click();await settled(page);
  await r.locator('.quote').click();
  assert.ok(await page.evaluate(()=>{const s=__happyuAgentReading,n=s.content.querySelector('[data-message-id="alpha-12"]');
   return Math.abs(n.getBoundingClientRect().top-s.viewport.getBoundingClientRect().top-12)<2;}));
+ const before=await position(page);
+ await page.evaluate(()=>fakeFeishu.append(31));await settled(page);await page.waitForTimeout(160);
+ const after=await position(page);
+ assert.equal(after.id,before.id);assert.ok(Math.abs(after.offset-before.offset)<2,'a quote navigation cancels following the live edge');
  assert.equal(await page.evaluate(()=>fakeFeishu.sends),0);
 });
 
@@ -433,6 +734,192 @@ test('message image cards load on demand with serialized permissions, zoom and c
  assert.deepEqual(await page.evaluate(()=>imagePermissions),['https://team.feishu.cn/message-image.png','']);
 });
 
+test('standalone Feishu image containers outside text bodies use the shared lazy preview',async t=>{
+ const page=await fixture(t),r=root(page);let requests=0;
+ await page.route('https://team.feishu.cn/standalone.svg',route=>{requests++;return route.fulfill({contentType:'image/svg+xml',
+  body:'<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><rect width="300" height="200" fill="blue"/></svg>'});});
+ await page.evaluate(()=>{
+  const n=document.querySelector('#alpha-29');n.classList.add('image-message');
+  n.querySelector('.message-content').remove();
+  n.querySelector('.message-section-left').insertAdjacentHTML('beforeend',
+   '<div class="messenger-image message-image"><span class="base-image-message larkw-img__wrapper">'
+   +'<img data-src="https://team.feishu.cn/standalone.svg" alt="独立图片"></span></div>');
+ });
+ await r.locator('.image-card').waitFor({timeout:2000});
+ assert.equal(await r.locator('.image-card').count(),1);
+ assert.ok(!(await r.locator('[data-message-id="alpha-29"] .body').textContent()).includes('[非文本消息]'));
+ assert.equal(requests,0);
+ await r.locator('.image-card').click();await r.locator('dialog img').evaluate(img=>img.decode());
+ assert.equal(requests,1);
+ await r.getByRole('button',{name:'放大图片',exact:true}).click();
+ assert.equal(await r.locator('dialog output').textContent(),'125%');
+});
+
+for(const layout of ['button','image element','bare image'])test(`image bodies are extracted without activating native controls (${layout})`,async t=>{
+ const page=await fixture(t),r=root(page);
+ await page.evaluate(layout=>{
+  window.nativeImageActions=0;
+  const n=document.querySelector('#alpha-29');n.classList.add('image-message');
+  if(layout==='button'){
+   n.querySelector('.message-content').innerHTML='<button class="base-image-message"><img data-src="/button-image.svg" alt="按钮图片"></button>';
+   n.querySelector('.base-image-message').onclick=()=>nativeImageActions++;
+  }else{
+   n.querySelector('.message-content').remove();
+   n.querySelector('.message-section-left').innerHTML='<img '+(layout==='image element'?'class="base-image-message" ':'')+'data-src="/button-image.svg" alt="独立图片">';
+   n.insertAdjacentHTML('afterbegin','<div class="lark-avatar"><img data-src="/avatar.svg"></div>');
+  }
+ },layout);
+ await r.locator('.image-card').waitFor({timeout:2000});
+ assert.equal(await r.locator('.image-card').count(),1);
+ assert.equal(await r.locator('.image-card').getAttribute('data-image'),'https://team.feishu.cn/button-image.svg');
+ assert.equal(await page.evaluate(()=>nativeImageActions),0);
+});
+
+test('unmounted image placeholders stay identifiable and update when an image element and address arrive',async t=>{
+ const page=await fixture(t),r=root(page);
+ await page.evaluate(()=>{
+  const n=document.querySelector('#alpha-29');n.classList.add('image-message');
+  n.querySelector('.message-content').remove();
+  n.querySelector('.message-section-left').insertAdjacentHTML('beforeend','<div class="base-image-message"><div class="base-image__placeholder"></div></div>');
+ });
+ await r.locator('.image-card').waitFor({timeout:2000});
+ assert.equal(await r.locator('.image-card').isDisabled(),false);
+ assert.ok(!(await r.locator('[data-message-id="alpha-29"] .body').textContent()).includes('[非文本消息]'));
+ await page.evaluate(()=>document.querySelector('#alpha-29 .base-image-message').innerHTML='<img id="pure-image" alt="稍后加载的图片">');
+ await page.waitForTimeout(180);
+ assert.equal(await r.locator('.image-card').count(),1);
+ await page.evaluate(()=>document.querySelector('#pure-image').setAttribute('data-src','https://team.feishu.cn/pure-image.svg'));
+ await page.waitForFunction(()=>Boolean(__happyuAgentReading.host.shadowRoot.querySelector('.image-card').dataset.image),undefined,{timeout:2000});
+ assert.equal(await r.locator('.image-card').getAttribute('data-image'),'https://team.feishu.cn/pure-image.svg');
+});
+
+async function pendingNativeImage(page){
+ await page.evaluate(()=>{
+  const n=document.querySelector('#alpha-20');n.classList.add('image-message');
+  n.querySelector('.message-content').remove();
+  n.querySelector('.message-section-left').innerHTML='<div class="messenger-image message-image" style="height:180px;width:220px">'
+   +'<div class="base-image__placeholder" style="height:180px;width:220px"></div></div>';
+ });
+ await root(page).locator('[data-message-id="alpha-20"] .image-card').waitFor();
+}
+
+test('clicking a placeholder scrolls the native image into view, triggers its real IntersectionObserver and opens shared preview',async t=>{
+ const page=await fixture(t),r=root(page);let requests=0;
+ await page.route('https://team.feishu.cn/lazy.svg',route=>{requests++;return route.fulfill({contentType:'image/svg+xml',
+  body:'<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><rect width="300" height="200" fill="blue"/></svg>'});});
+ await pendingNativeImage(page);
+ await page.evaluate(()=>{
+  window.nativeImageActivations=0;window.imagePermissions=[];
+  __happyuAgentReading.previewBridge=url=>{imagePermissions.push(url);return Promise.resolve();};
+  const target=document.querySelector('#alpha-20 .message-image');
+  window.nativeImageObserver=new IntersectionObserver(entries=>{
+   if(!entries.some(e=>e.isIntersecting)||nativeImageActivations)return;
+   nativeImageActivations++;
+   setTimeout(()=>target.innerHTML='<img data-src="https://team.feishu.cn/lazy.svg" alt="懒加载图片">',160);
+  },{root:document.querySelector('.messageList .scroller')});
+  nativeImageObserver.observe(target);
+ });await page.waitForTimeout(100);
+ const card=r.locator('[data-message-id="alpha-20"] .image-card');
+ assert.equal(await page.evaluate(()=>nativeImageActivations),0);
+ assert.equal(await card.isDisabled(),false);assert.equal(await card.textContent(),'▧ imageView · 图片');
+ await card.scrollIntoViewIfNeeded();await page.waitForTimeout(60);const before=await position(page);
+ assert.equal(await page.evaluate(()=>nativeImageActivations),0,'scrolling only the reader cannot activate native lazy loading');
+ await card.click();await r.locator('dialog img').evaluate(img=>img.decode());
+ assert.equal(await page.evaluate(()=>nativeImageActivations),1);assert.equal(requests,1);
+ assert.deepEqual(await page.evaluate(()=>imagePermissions),['https://team.feishu.cn/lazy.svg']);
+ const after=await position(page);assert.equal(after.id,before.id);assert.ok(Math.abs(after.offset-before.offset)<2);
+ await r.getByRole('button',{name:'放大图片',exact:true}).click();assert.equal(await r.locator('dialog output').textContent(),'125%');
+});
+
+test('image loading timeout releases its card for retry and late addresses never auto-open after timeout',async t=>{
+ const page=await fixture(t),r=root(page);await page.clock.install();
+ await page.route('https://team.feishu.cn/retry-image.svg',route=>route.fulfill({contentType:'image/svg+xml',
+  body:'<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><rect width="300" height="200" fill="blue"/></svg>'}));
+ await page.evaluate(()=>{
+  const n=document.querySelector('#alpha-20');n.classList.add('image-message');n.querySelector('.message-content').remove();
+  n.querySelector('.message-section-left').innerHTML='<div class="message-image" style="height:180px"><div class="base-image__placeholder"></div></div>';
+ });await page.clock.runFor(300);
+ const card=r.locator('[data-message-id="alpha-20"] .image-card');
+ await card.click();assert.equal(await card.isDisabled(),true);
+ await page.clock.runFor(10400);
+ assert.equal(await card.isDisabled(),false);assert.equal(await page.evaluate(()=>__happyuAgentReading.imageLoad),null);
+ assert.match(await r.locator('.status').textContent(),/图片地址尚未就绪/);
+ await page.evaluate(()=>document.querySelector('#alpha-20 .message-image').innerHTML='<img data-src="https://team.feishu.cn/retry-image.svg">');
+ await page.clock.runFor(300);assert.equal(await r.locator('dialog').count(),0);
+ assert.equal(await r.locator('.status').textContent(),'','late image addresses clear only the image loading error');
+ await card.click();await r.locator('dialog img').evaluate(img=>img.decode());
+ assert.equal(await r.locator('dialog img').getAttribute('src'),'https://team.feishu.cn/retry-image.svg');
+});
+
+test('a virtualized native image message is restored before resolving its image slot',async t=>{
+ const page=await fixture(t),r=root(page);
+ await page.route('https://team.feishu.cn/restored-image.svg',route=>route.fulfill({contentType:'image/svg+xml',
+  body:'<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><rect width="300" height="200" fill="blue"/></svg>'}));
+ await pendingNativeImage(page);
+ await page.evaluate(()=>{
+  const message=document.querySelector('#alpha-20');
+  message.querySelector('.message-image').innerHTML='<img data-src="https://team.feishu.cn/restored-image.svg">';
+  const saved=message.closest('.messageItem-wrapper').outerHTML;message.closest('.messageItem-wrapper').remove();
+  document.querySelector('.messageList .scroller').addEventListener('scroll',()=>setTimeout(()=>
+   document.querySelector('#alpha-21').closest('.messageItem-wrapper').insertAdjacentHTML('beforebegin',saved),80),{once:true});
+ });await page.waitForTimeout(180);
+ await r.locator('[data-message-id="alpha-20"] .image-card').click();
+ await r.locator('dialog img').evaluate(img=>img.decode());
+ assert.equal(await r.locator('dialog img').getAttribute('src'),'https://team.feishu.cn/restored-image.svg');
+ assert.equal(await page.evaluate(()=>__happyuAgentReading.imageLoad),null);
+});
+
+test('a placeholder keeps its identity when an earlier inline image finishes loading before an already loaded image',async t=>{
+ const page=await fixture(t),r=root(page);await page.clock.install();
+ await page.route('https://team.feishu.cn/first-lazy.svg',route=>route.fulfill({contentType:'image/svg+xml',
+  body:'<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><rect width="300" height="200" fill="blue"/></svg>'}));
+ await page.evaluate(()=>{
+  document.querySelector('#alpha-20 .message-content').innerHTML='<p>两张图片</p>'
+   +'<div id="first-slot" class="base-image-message"><div class="base-image__placeholder"></div></div>'
+   +'<div class="base-image-message"><img data-src="https://team.feishu.cn/second-already.svg"></div>';
+ });await page.clock.runFor(300);
+ const card=r.locator('[data-message-id="alpha-20"] [data-load-image]');
+ await card.click();assert.equal(await r.locator('dialog').count(),0);
+ await page.evaluate(()=>document.querySelector('#first-slot').innerHTML='<img data-src="https://team.feishu.cn/first-lazy.svg">');
+ await page.clock.runFor(300);
+ await r.locator('dialog img').evaluate(img=>img.decode());
+ assert.equal(await r.locator('dialog img').getAttribute('src'),'https://team.feishu.cn/first-lazy.svg');
+});
+
+for(const action of ['switch','dispose'])test(`pending image loading is cancelled on ${action} and a late address cannot open a preview`,async t=>{
+ const page=await fixture(t),r=root(page);await pendingNativeImage(page);await page.clock.install();
+ await page.evaluate(()=>{
+  window.imagePermissions=[];__happyuAgentReading.previewBridge=url=>{imagePermissions.push(url);return Promise.resolve();};
+  window.oldImageRoot=document.querySelector('#alpha-20 .message-image');
+ });
+ await r.locator('[data-message-id="alpha-20"] .image-card').click();
+ assert.ok(await page.evaluate(()=>Boolean(__happyuAgentReading.imageLoad)));
+ if(action==='switch'){
+  await r.getByRole('combobox').selectOption('beta');await page.clock.runFor(600);
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.context),'beta');
+  assert.equal(await page.evaluate(()=>__happyuAgentReading.imageLoad),null);
+ }else await page.evaluate(()=>__happyuAgentReading.dispose());
+ await page.evaluate(()=>oldImageRoot.innerHTML='<img data-src="https://team.feishu.cn/late.svg">');await page.clock.runFor(11000);
+ assert.equal(await r.locator('dialog').count(),0);assert.deepEqual(await page.evaluate(()=>imagePermissions),[]);
+});
+
+test('mixed content does not duplicate nested image wrappers or import avatars, quotes, reactions and video posters',async t=>{
+ const page=await fixture(t),r=root(page);
+ await page.evaluate(()=>{
+  const n=document.querySelector('#alpha-29');
+  n.querySelector('.message-content').innerHTML='<p>图文正文</p><div class="base-image-message"><img data-src="/first.svg" alt="第一张"></div>';
+  n.querySelector('.message-section-left').insertAdjacentHTML('beforeend',
+   '<div class="messenger-image message-image"><div class="base-image-message"><img data-src="/second.svg" alt="第二张"></div></div>'
+   +'<div class="message-header"><div class="base-image-message"><img data-src="/quote.svg"></div></div>'
+   +'<div class="message-reactions"><div class="base-image-message"><img data-src="/reaction.svg"></div></div>'
+   +'<div class="videoPreview"><div class="base-image-message"><img data-src="/poster.svg"></div></div>');
+  n.insertAdjacentHTML('afterbegin','<div class="avatar"><img data-src="/avatar.svg"></div>');
+ });
+ await r.getByText('图文正文',{exact:true}).waitFor();
+ assert.deepEqual(await r.locator('.image-card').evaluateAll(nodes=>nodes.map(n=>n.dataset.image)),
+  ['https://team.feishu.cn/first.svg','https://team.feishu.cn/second.svg']);
+});
+
 test('a delayed data-src invalidates its message snapshot and enables image preview without manual refresh',async t=>{
  const page=await fixture(t),r=root(page);let requests=0;
  await page.route('https://team.feishu.cn/delayed.svg',route=>{requests++;return route.fulfill({contentType:'image/svg+xml',
@@ -441,9 +928,9 @@ test('a delayed data-src invalidates its message snapshot and enables image prev
   window.unchangedMessage=__happyuAgentReading.content.firstElementChild;
   document.querySelector('#alpha-29 .message-content').insertAdjacentHTML('beforeend','<img id="delayed-image" alt="延迟图片">');
  });
- await r.locator('.image-card').waitFor();assert.equal(await r.locator('.image-card').isDisabled(),true);
+ await r.locator('.image-card').waitFor();assert.equal(await r.locator('.image-card').isDisabled(),false);
  await page.evaluate(()=>document.querySelector('#delayed-image').setAttribute('data-src','https://team.feishu.cn/delayed.svg'));
- await page.waitForFunction(()=>!__happyuAgentReading.host.shadowRoot.querySelector('.image-card').disabled,{},{timeout:2000});
+ await page.waitForFunction(()=>Boolean(__happyuAgentReading.host.shadowRoot.querySelector('.image-card').dataset.image),{},{timeout:2000});
  assert.equal(requests,0,'image remains lazy until the preview is opened');
  assert.equal(await page.evaluate(()=>unchangedMessage===__happyuAgentReading.content.firstElementChild),true);
  await r.locator('.image-card').click();await r.locator('dialog img').evaluate(img=>img.decode());

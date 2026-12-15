@@ -130,7 +130,27 @@
   const liveFeed = id => [...messenger()?.querySelectorAll('[data-feed-id]') || []].find(n => n.getAttribute('data-feed-id') === id);
   const nativeList = () => document.querySelector('#root-messenger-chat .chat-tabPanel-active .messageList, #root-messenger-chat .messageList, #messenger .messageList');
   const nativeScroller = () => nativeList()?.querySelector('.scroller') || null;
+  const latestControlSelector = '.messageTip__toNewestTip:not(.messageTip__toNewestTip--up), .messageTip__countTip--bottom';
+  const nativeLatestControl = () => {
+    const list = nativeList(), container = list?.closest('.messageContainer') || list?.parentElement;
+    return [...container?.querySelectorAll(latestControlSelector) || []].find(node => {
+      if (node.closest('.chatThreads, .threadMessagesModal, [hidden], [aria-hidden="true"]')
+        || /--hidden|--fadeOut/.test(node.className) || node.classList.contains('fadeOut')) return false;
+      const style = getComputedStyle(node);
+      return style.display !== 'none' && style.visibility !== 'hidden' && node.getClientRects().length;
+    });
+  };
   const atBottom = () => viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop < 48;
+  const tailPosition = chat => chat.tail?.position;
+  const nativeAtLatest = chat => {
+    const scroll = nativeScroller();
+    return scroll && scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 2
+      && (!Number.isFinite(chat?.seenPosition) || tailPosition(chat) >= chat.seenPosition);
+  };
+  const followingBottom = () => {
+    const chat = current();
+    return atBottom() && !state.imageLoad && !state.latestLoad && !chat?.holdBottom && (!chat?.unread || nativeAtLatest(chat));
+  };
   const anchor = () => {
     const top = viewport.getBoundingClientRect().top;
     for (const node of content.children) {
@@ -142,7 +162,7 @@
   const savePosition = () => {
     const chat = current(); if (!chat || state.pendingSwitch || state.restoringPosition) return;
     const visible = anchor();
-    chat.position = {...visible, top: viewport.scrollTop, bottom: atBottom(),
+    chat.position = {...visible, top: viewport.scrollTop, bottom: followingBottom(),
       nativeTop: chat.messages.get(visible.id)?.nativeTop ?? nativeScroller()?.scrollTop ?? 0};
     positions[state.context] = chat.position;
     clearTimeout(state.saveTimer); state.saveTimer = setTimeout(persist, 250);
@@ -170,9 +190,33 @@
     state.historyFailure = error ? state.context : null;
     if (error) status.textContent = error;
   };
+  const endNewer = () => {
+    clearTimeout(state.newerTimer); state.newerTimer = null; state.newerLoad = null;
+  };
+  const endLatest = error => {
+    clearTimeout(state.latestTimer); clearTimeout(state.latestSettleTimer);
+    document.removeEventListener('scroll', latestSourceScroll, true);
+    state.latestTimer = null; state.latestSettleTimer = null; state.latestLoad = null;
+    if (current()) current().followLatest = false;
+    if (error) { if (current()) current().holdBottom = true; status.textContent = error; }
+    updateLatest();
+  };
+  const loadNewer = () => {
+    const chat = current(), scroll = nativeScroller();
+    if (!chat || !scroll || state.newerLoad || state.latestLoad || state.loading || state.pendingSwitch || state.failedSwitch
+      || state.restoringPosition || document.hidden) return;
+    if (!chat.unread && !chat.holdBottom && nativeAtLatest(chat)) { state.requestRefresh(); return; }
+    // Reading through newer pages is distinct from explicitly following the live end of the chat.
+    chat.holdBottom = true; savePosition();
+    state.newerLoad = {context: state.context, seen: chat.seenPosition, tail: tailPosition(chat), ids: chat.nativeIds};
+    state.newerTimer = setTimeout(endNewer, 8000);
+    const from = Math.max(scroll.scrollTop, chat.tail?.nativeTop ?? 0);
+    scrollNative(from + Math.max(1, scroll.clientHeight * .8), scroll);
+    state.requestRefresh();
+  };
   const loadHistory = () => {
     if (state.loading || state.pendingSwitch || state.restoringPosition || document.hidden || !current()) return;
-    savePosition(); status.textContent = '';
+    endLatest(); endNewer(); savePosition(); status.textContent = '';
     const chat = current();
     state.historyBefore = chat.first; state.loading = true; history.disabled = true;
     state.historyContext = state.context;
@@ -183,21 +227,88 @@
   };
   const updateLatest = () => {
     const chat = current();
-    latest.textContent = chat?.unread ? (chat.unreadAtLeast ? '至少 ' : '') + chat.unread + ' 条新消息 ↓' : '回到最新消息';
+    latest.disabled = Boolean(state.latestLoad);
+    latest.textContent = state.latestLoad ? '正在加载最新消息…'
+      : chat?.unread ? (chat.unreadAtLeast ? '至少 ' : '') + chat.unread + ' 条新消息 ↓' : '回到最新消息';
     latest.title = chat?.unreadAtLeast ? '原页面尚未给出完整数量，当前显示已确认的最少条数' : '查看最新消息';
   };
   const markRead = chat => {
     if (!chat) return;
-    chat.unread = 0; chat.unreadAtLeast = false; chat.ackNative = chat.nativeToken; chat.feedTotal = null;
+    chat.unread = 0; chat.unreadAtLeast = false; chat.feedTotal = null;
+    if (chat.nativeToken && chat.nativeToken !== 'null') chat.ackNative = chat.nativeToken;
+  };
+  const finishLatest = () => {
+    const chat = current(), token = state.latestLoad?.nativeToken; endLatest();
+    if (chat) {
+      chat.followLatest = true; chat.holdBottom = false; markRead(chat);
+      if (token && token !== 'null') chat.ackNative = token;
+    }
+    updateLatest(); savePosition();
+  };
+  const latestReady = pending => {
+    const chat = current(), ids = sourceIds(nativeList());
+    return ids.size && [...ids].every(id => chat?.messages.has(id)) && !nativeLatestControl() && nativeAtLatest(chat)
+      && (!pending.clicked || pending.confirmed);
+  };
+  const latestRows = () => [...nativeList()?.querySelectorAll('.js-message-item.message-item') || []].filter(node => node.id);
+  const observeLatest = (pending, scrolled = false) => {
+    if (pending.confirmed) return;
+    const rows = latestRows(), scroll = nativeScroller();
+    const sameWindow = rows.length === pending.ids.size && rows.every(node => pending.ids.has(node.id));
+    // A native response may reuse IDs, but merely removing old virtualized rows is not a response.
+    if (rows.some(node => !pending.ids.has(node.id)) || sameWindow && rows.some(node => !pending.nodes.has(node))) pending.confirmed = true;
+    // Only native movement in the unchanged source window can confirm a scroll-only operation.
+    // The adapter must not move the source to its old bottom before this evidence is available.
+    if (sameWindow && scroll === pending.scroll && scroll.scrollHeight === pending.height && scroll.clientHeight === pending.clientHeight
+      && scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 2 && (scrolled || scroll.scrollTop !== pending.top)) pending.confirmed = true;
+  };
+  const latestSourceScroll = event => {
+    const pending = state.latestLoad;
+    if (!pending || pending.context !== state.context || event.target !== nativeScroller()) return;
+    observeLatest(pending, true); state.requestRefresh();
+  };
+  const advanceLatest = () => {
+    const pending = state.latestLoad, chat = current(), scroll = nativeScroller();
+    if (!pending || pending.context !== state.context || !chat || !scroll || state.pendingSwitch) return;
+    viewport.scrollTop = viewport.scrollHeight; state.lastTop = viewport.scrollTop;
+    observeLatest(pending);
+    if ((!pending.clicked || pending.confirmed) && scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop >= 2) scrollNative(scroll.scrollHeight, scroll);
+    const ids = chat.nativeIds;
+    // Hiding the native shortcut or unmounting old rows alone does not confirm completion.
+    if (!latestReady(pending)) return;
+    if (!pending.clicked) { finishLatest(); return; }
+    const signature = JSON.stringify([[...ids], scroll.scrollHeight, scroll.clientHeight]);
+    if (pending.settled === signature) return;
+    pending.settled = signature; clearTimeout(state.latestSettleTimer);
+    state.latestSettleTimer = setTimeout(() => {
+      state.latestSettleTimer = null;
+      if (state.latestLoad !== pending) return;
+      if (latestReady(pending)) finishLatest();
+      else { pending.settled = null; state.requestRefresh(); }
+    }, 400);
   };
   const jumpLatest = () => {
-    if (state.pendingSwitch) return;
-    markRead(current());
+    const chat = current(), scroll = nativeScroller();
+    if (state.pendingSwitch || state.failedSwitch || state.latestLoad || !chat || !scroll || document.hidden) return;
+    cancelImageLoad(); endNewer();
+    const control = nativeLatestControl();
+    chat.followLatest = true; chat.holdBottom = false;
+    const rows = latestRows();
+    state.latestLoad = {context: state.context, ids: new Set(rows.map(node => node.id)), nodes: new WeakSet(rows),
+      scroll, top: scroll.scrollTop, height: scroll.scrollHeight, clientHeight: scroll.clientHeight,
+      nativeToken: chat.nativeToken, clicked: Boolean(control)};
+    document.addEventListener('scroll', latestSourceScroll, true);
     endHistory(); status.textContent = ''; state.restoringPosition = null; clearTimeout(state.positionTimer);
     updateLatest();
     viewport.scrollTop = viewport.scrollHeight;
     state.lastTop = viewport.scrollTop;
-    scrollNative(nativeScroller()?.scrollHeight || 0);
+    state.latestTimer = setTimeout(() => {
+      endLatest('最新消息尚未加载完成，请重试或切回原页面查看。'); savePosition();
+    }, 10000);
+    // Feishu's native shortcut fetches the live edge; scrolling only reaches the current history window.
+    if (control) control.click();
+    else scrollNative(scroll.scrollHeight, scroll);
+    advanceLatest();
     savePosition(); state.requestRefresh();
   };
   const captureFeeds = () => {
@@ -243,6 +354,9 @@
   };
   const sourceIds = list => new Set([...list?.querySelectorAll('.js-message-item.message-item') || []].map(n => n.id).filter(Boolean));
   const beginSwitch = pending => {
+    cancelImageLoad();
+    endLatest();
+    endNewer();
     clearTimeout(state.switchTimer);
     state.failedSwitch = null; state.pendingSwitch = pending; select.disabled = true;
     state.switchTimer = setTimeout(() => {
@@ -268,8 +382,37 @@
     else scrollNative(feed.nativeTop, feedScroller());
     panel.hidden = true; state.requestRefresh();
   };
+  const imageContainers = '.message-image, .messenger-image, .base-image-message, .larkw-img__wrapper';
+  const imageExclusions = '.message-header, .message-info, .message-info-name, .message-timestamp, .message-metas-theme,'
+    + ' .message-reactions, .reaction-list, .videoPreview, .video-message, .file-message, .message-file, [class*="avatar"], .larkw-emoji__wrapper';
+  const isEmoji = node => node.matches('.larkw-emoji__img, [data-lark-emoji-key], .emoji') || node.closest('.larkw-emoji__wrapper');
+  const imageRef = (source, sources) => {
+    const message = sources.message;
+    if (sources.single) return 'single';
+    let root = source.closest(imageContainers) || source;
+    for (let outer = root.parentElement?.closest(imageContainers); outer && message.contains(outer); outer = root.parentElement?.closest(imageContainers)) root = outer;
+    const path = [];
+    for (let node = root; node && node !== message; node = node.parentElement) path.unshift([...node.parentElement.children].indexOf(node));
+    const assets = [...root.querySelectorAll('img, .base-image__placeholder')].filter(node => !node.closest(imageExclusions) && !isEmoji(node)
+      && (node.matches('img') || !node.querySelector('img')));
+    return path.join('.') + ':' + Math.max(0, assets.indexOf(source));
+  };
+  const imageCard = (parent, url, name, sources, source) => {
+    const button = make('button', 'image-card', '▧ imageView · ' + name, parent);
+    button.dataset.imageSlot = String(sources.length); sources.push(source);
+    button.dataset.imageRef = imageRef(source, sources);
+    if (url) button.dataset.image = url;
+    else { button.dataset.loadImage = 'true'; button.title = '点击定位原消息并触发图片加载'; }
+  };
+  const imageUrl = node => [node.getAttribute('data-origin-file'), node.getAttribute('data-src'), node.currentSrc, node.getAttribute('src')]
+    .map(value => safeUrl(value, true)).find(Boolean) || '';
+  const copyImage = (node, output, seen, sources) => {
+    if (seen.has(node) || seen.size >= 64) return;
+    seen.add(node);
+    imageCard(output, imageUrl(node), node.alt || '图片', sources, node);
+  };
   // Build a sanitized message body. Never clone the site's controls, React attributes or editable inputs.
-  const copyBody = (source, output) => {
+  const copyBody = (source, output, seenImages, sources) => {
     if (!source) return;
     let visited = 0, chars = 0;
     const walk = (node, parent, depth) => {
@@ -280,12 +423,10 @@
       }
       if (node.nodeType !== Node.ELEMENT_NODE || node.matches('script,style,iframe,button,input,textarea,select,[contenteditable="true"],.height-limit-btn,.message-header,.message-metas-theme')) return;
       if (node.matches('img')) {
-        if (node.matches('.larkw-emoji__img, [data-lark-emoji-key], .emoji') || node.closest('.larkw-emoji__wrapper')) {
+        if (isEmoji(node)) {
           parent.append(document.createTextNode(node.alt || '[表情]')); return;
         }
-        const url = safeUrl(node.getAttribute('data-src') || node.currentSrc || node.getAttribute('src'), true);
-        const button = make('button', 'image-card', '▧ imageView · ' + (node.alt || '图片'), parent);
-        if (url) button.dataset.image = url; else button.disabled = true;
+        copyImage(node, parent, seenImages, sources);
         return;
       }
       if (node.matches('video, audio, canvas, svg')) return;
@@ -297,6 +438,91 @@
       for (const child of node.childNodes) { if (visited >= 2500 || chars >= 30000) break; walk(child, next, depth + 1); }
     };
     walk(source, output, 0);
+  };
+  const copyMessageImages = (message, output, seen, sources) => {
+    // Pure image messages use their own body; native image buttons are read without invoking them.
+    const roots = [...message.querySelectorAll(imageContainers)].filter(root => !root.closest(imageExclusions)
+      && !message.contains(root.parentElement?.closest(imageContainers)));
+    if (message.matches(imageContainers)) roots.unshift(message);
+    for (const root of roots.slice(0, 64)) {
+      const images = (root.matches('img') ? [root] : [...root.querySelectorAll('img')])
+        .filter(image => !image.closest(imageExclusions) && !isEmoji(image));
+      if (images.length) for (const image of images) copyImage(image, output, seen, sources);
+      else if (!root.querySelector('video, audio') && output.querySelectorAll('.image-card').length < 64)
+        imageCard(output, '', '图片', sources, root);
+    }
+    if (message.matches('.image-message') && !output.querySelector('.image-card')) {
+      for (const image of message.querySelectorAll('img')) if (!image.closest(imageExclusions) && !isEmoji(image)) copyImage(image, output, seen, sources);
+      if (!output.querySelector('.image-card')) imageCard(output, '', '图片', sources, message);
+    }
+  };
+  const extractBody = node => {
+    const body = make('div', 'body'), sources = [], seen = new Set();
+    sources.message = node;
+    sources.single = node.matches('.image-message') && [...node.querySelectorAll('img')].filter(image => !image.closest(imageExclusions) && !isEmoji(image)).length <= 1
+      && [...node.querySelectorAll(imageContainers)].filter(root => !root.closest(imageExclusions) && !node.contains(root.parentElement?.closest(imageContainers))).length <= 1;
+    copyBody(node.querySelector('.message-content') || node.querySelector('.message-text'), body, seen, sources);
+    copyMessageImages(node, body, seen, sources);
+    return {body, sources};
+  };
+  const pendingImageCard = pending => [...state.conversations.get(pending.context)?.messages.get(pending.id)?.node.querySelectorAll('.image-card') || []]
+    .find(card => card.dataset.imageRef === pending.ref);
+  const clearImageFailure = () => {
+    if (state.imageFailure?.text === status.textContent) status.textContent = '';
+    state.imageFailure = null;
+  };
+  const cancelImageLoad = error => {
+    const pending = state.imageLoad; state.imageLoad = null;
+    clearTimeout(state.imageTimer); state.imageTimer = null;
+    if (pending) {
+      const card = pendingImageCard(pending);
+      if (card) { card.disabled = false; card.textContent = pending.label; }
+    }
+    if (error && pending?.context === state.context) {
+      state.imageFailure = {context: pending.context, id: pending.id, ref: pending.ref, text: error};
+      status.textContent = error;
+    }
+  };
+  const advanceImageLoad = () => {
+    if (state.imageFailure?.context === state.context && pendingImageCard(state.imageFailure)?.dataset.image) clearImageFailure();
+    const pending = state.imageLoad;
+    if (!pending || state.disposed || pending.context !== state.context || state.pendingSwitch) return;
+    const card = pendingImageCard(pending);
+    const node = [...nativeList()?.querySelectorAll('.js-message-item.message-item') || []]
+      .find(node => (node.id || node.closest('[data-id]')?.getAttribute('data-id')) === pending.id);
+    if (!node) {
+      if (!pending.restoreRequested) {
+        pending.restoreRequested = true;
+        scrollNative(current()?.messages.get(pending.id)?.nativeTop || 0);
+      }
+      return;
+    }
+    // Keep source nodes local: cached reader cards must not retain virtualized native DOM.
+    const extracted = extractBody(node), candidate = [...extracted.body.querySelectorAll('.image-card')].find(card => card.dataset.imageRef === pending.ref);
+    const url = candidate?.dataset.image;
+    if (url && card) {
+      cancelImageLoad(); card.dataset.image = url; delete card.dataset.loadImage; card.title = '';
+      if (candidate) card.textContent = candidate.textContent;
+      state.openImagePreview(card); return;
+    }
+    if (card) { card.disabled = true; card.textContent = '▧ imageView · 正在加载图片…'; }
+    const scroll = nativeScroller(), source = extracted.sources[Number(candidate?.dataset.imageSlot)] || node;
+    if (scroll && pending.alignments < 2) {
+      const rect = source.getBoundingClientRect(), bounds = scroll.getBoundingClientRect();
+      if (!pending.alignments || rect.bottom <= bounds.top || rect.top >= bounds.bottom) {
+        pending.alignments++;
+        scrollNative(scroll.scrollTop + rect.top - bounds.top - Math.max(0, (scroll.clientHeight - rect.height) / 2), scroll);
+      }
+    }
+  };
+  const loadImage = button => {
+    if (state.pendingSwitch || state.failedSwitch || state.restoringPosition || document.hidden) return;
+    const id = button.closest('[data-message-id]')?.dataset.messageId, slot = Number(button.dataset.imageSlot);
+    if (!id || !Number.isInteger(slot) || slot < 0 || slot >= 64) return;
+    cancelImageLoad(); clearImageFailure(); endLatest(); endHistory(); endNewer(); status.textContent = '';
+    state.imageLoad = {context: state.context, id, ref: button.dataset.imageRef, label: button.textContent, alignments: 0};
+    state.imageTimer = setTimeout(() => cancelImageLoad('图片地址尚未就绪，可点击图片卡片重试，或切回原页面检查图片。'), 10000);
+    savePosition(); advanceImageLoad(); state.requestRefresh();
   };
   const readMessage = (node, author, previous) => {
     const id = node.id || node.closest('[data-id]')?.getAttribute('data-id'); if (!id) return null;
@@ -315,9 +541,8 @@
     const quoteId = node.querySelector('[data-reply-message-id]')?.getAttribute('data-reply-message-id') || '';
     const count = clean(node.querySelector('.reply-meta-tips .tips-description'));
     const rawPosition = node.getAttribute('data-position'), position = rawPosition === null ? NaN : Number(rawPosition);
-    const body = make('div', 'body');
-    copyBody(node.querySelector('.message-content') || node.querySelector('.message-text'), body);
-    if (!clean(body) && !body.querySelector('[data-image]')) body.textContent = node.matches('.sticker-message') ? '[表情]' : '[非文本消息]';
+    const {body} = extractBody(node);
+    if (!clean(body) && !body.querySelector('.image-card')) body.textContent = node.matches('.sticker-message') ? '[表情]' : '[非文本消息]';
     const signature = JSON.stringify([name, time, self, quoteName, quoteText, quoteId, count, body.innerHTML]);
     if (previous?.signature === signature) {
       const result = {...previous, position, nativeTop, badge}; state.messageSnapshots.set(node, result); return result;
@@ -439,7 +664,7 @@
     const switching = id !== state.context;
     if (state.pendingSwitch && id !== state.pendingSwitch.id) return;
     // A retry can return to the displayed chat; capture its live anchor before rebuilding the cards.
-    const visiblePosition = switching ? null : {...anchor(), top: viewport.scrollTop, bottom: atBottom()};
+    const visiblePosition = switching ? null : {...anchor(), top: viewport.scrollTop, bottom: followingBottom()};
     if (switching || state.pendingSwitch) {
       let pending = state.pendingSwitch || (state.failedSwitch?.id === id ? state.failedSwitch : null);
       if (!pending) {
@@ -465,7 +690,7 @@
     }
     const chat = current();
     let position = switching ? chat.position : visiblePosition;
-    let following = !position || position.bottom;
+    let following = (Boolean(state.latestLoad) || chat.followLatest || !position || position.bottom) && !chat.holdBottom;
     nativeBoundary(chat, list);
     let author = '', added = 0;
     // These observed upper bounds survive cache eviction; evicted rows must not become new arrivals again.
@@ -495,6 +720,7 @@
       status.textContent = '当前会话最多保留 1000 条消息，可上滑重新加载历史。';
     }
     chat.messages = new Map(sorted.map(m => [m.id, m]));
+    chat.tail = sorted.at(-1);
     chat.characters = characters;
     // Bound all retained conversations to 3000 messages without evicting the active conversation.
     let total = [...state.conversations.values()].reduce((sum, c) => sum + c.messages.size, 0);
@@ -505,6 +731,8 @@
     chat.first = sorted.find(m => Number.isFinite(m.position))?.position;
     chat.nativeIds = sourceIds(list);
     reconcile(chat);
+    if (state.newerLoad?.context === id && (chat.seenPosition > state.newerLoad.seen || tailPosition(chat) > state.newerLoad.tail
+      || chat.nativeIds.size !== state.newerLoad.ids.size || [...chat.nativeIds].some(messageId => !state.newerLoad.ids.has(messageId)))) endNewer();
     const boundaryMessage = renderBoundary(chat);
     if (switching && !position && boundaryMessage) {
       position = {id: boundaryMessage.id, offset: 12, top: 0, bottom: false}; following = false;
@@ -514,7 +742,8 @@
     if (state.historyContext === id && chat.first < state.historyBefore && (state.loading || state.historyFailure === id)) {
       endHistory(); status.textContent = '';
     }
-    const previewChanged = updateUnread(chat, list, {following, added, oldBadge});
+    const previewChanged = updateUnread(chat, list, {following: following && !state.latestLoad, added, oldBadge});
+    if (state.latestLoad && chat.nativeToken !== 'null') state.latestLoad.nativeToken = chat.nativeToken;
     updateLatest();
     if (switching && position && !position.bottom && position.id && !chat.messages.has(position.id)) {
       state.restoringPosition = {id: position.id, position};
@@ -529,8 +758,10 @@
       restorePosition(state.restoringPosition.position); state.restoringPosition = null;
       clearTimeout(state.positionTimer); status.textContent = '';
     } else if (!state.restoringPosition) restorePosition(following ? null : position);
-    if (following && previewChanged) scrollNative(nativeScroller()?.scrollHeight || 0);
-    savePosition();
+    const scroll = nativeScroller();
+    if (following && !state.latestLoad && (previewChanged || chat.followLatest) && scroll && scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop >= 2)
+      scrollNative(scroll.scrollHeight, scroll);
+    advanceLatest(); savePosition(); advanceImageLoad();
   };
   state.requestRefresh = () => {
     if (state.disposed || document.hidden || state.timer !== null) return;
@@ -546,24 +777,26 @@
       const message = target.closest('.js-message-item');
       if (message) state.dirtyMessages.add(message);
       // Ignore animation/composer/app navigation changes outside the message and conversation surfaces.
-      if (message || target.closest('.messageList, [data-feed-id], .feed-main-list, .chatWindow_header_title, .messageTip__countTip--bottom, [data-new-message-count]')
+      if (message || target.closest('.messageList, [data-feed-id], .feed-main-list, .chatWindow_header_title, [class*="messageTip__"], [data-new-message-count]')
         || record.type === 'childList' && [...record.addedNodes, ...record.removedNodes].some(n => n.nodeType === Node.ELEMENT_NODE
-          && (n.matches('#root-messenger-chat, #messenger, .messageList, [data-feed-id], .messageTip__countTip--bottom, [data-new-message-count]')
-            || n.querySelector('.messageList, [data-feed-id], .messageTip__countTip--bottom, [data-new-message-count]')))) relevant = true;
+          && (n.matches('#root-messenger-chat, #messenger, .messageList, [data-feed-id], [class*="messageTip__"], [data-new-message-count]')
+            || n.querySelector('.messageList, [data-feed-id], [class*="messageTip__"], [data-new-message-count]')))) relevant = true;
     }
     if (relevant) state.requestRefresh();
   });
   const visibility = () => {
-    if (document.hidden) { savePosition(); persist(); clearTimeout(state.timer); state.timer = null; endHistory(); state.closeImagePreview(); }
+    if (document.hidden) { endLatest(); savePosition(); persist(); clearTimeout(state.timer); state.timer = null; endHistory(); endNewer(); cancelImageLoad(); state.closeImagePreview(); }
     else state.requestRefresh();
   };
   state.dispose = () => {
     if (state.disposed) return;
     savePosition(); persist(); state.disposed = true;
-    for (const name of ['timer', 'historyTimer', 'switchTimer', 'positionTimer', 'saveTimer']) clearTimeout(state[name]);
+    cancelImageLoad(); endLatest();
+    for (const name of ['timer', 'historyTimer', 'newerTimer', 'switchTimer', 'positionTimer', 'saveTimer']) clearTimeout(state[name]);
     state.observer.disconnect();
     document.removeEventListener('visibilitychange', visibility);
     document.removeEventListener('focusin', guardFocus, true);
+    document.removeEventListener('load', sourceImageEvent, true); document.removeEventListener('error', sourceImageEvent, true);
     state.closeImagePreview();
     for (const [node, top] of state.originalScrolls) if (node.isConnected) node.scrollTop = top;
     for (const [node, value] of state.inertRoots) { if (value === null) node.removeAttribute('inert'); else node.setAttribute('inert', value); }
@@ -573,9 +806,16 @@
     if (state.originalFocus?.isConnected) state.originalFocus.focus({preventScroll: true});
   };
   installImagePreview(state, shadow);
+  const sourceImageEvent = event => {
+    if (state.imageLoad && event.target instanceof HTMLImageElement && event.target.closest('.js-message-item')) advanceImageLoad();
+  };
   content.addEventListener('click', event => {
-    const image = event.target.closest('[data-image]');
-    if (image) { state.openImagePreview(image); return; }
+    const image = event.target.closest('.image-card');
+    if (image) {
+      if (image.dataset.image) { cancelImageLoad(); clearImageFailure(); state.openImagePreview(image); }
+      else loadImage(image);
+      return;
+    }
     const quote = event.target.closest('.quote'); if (!quote) return;
     const messages = [...current().messages.values()], before = messages.findIndex(m => m.node.contains(quote));
     // Prefer an explicit target ID; quoted author+excerpt is used only when exactly one preceding message matches.
@@ -583,6 +823,7 @@
       && m.text.includes(quote.dataset.quoteText));
     const target = current().messages.get(quote.dataset.quoteId) || (candidates.length === 1 ? candidates[0] : null);
     if (!target) { status.textContent = '引用的原消息尚未加载，引用内容已显示在消息上方。'; return; }
+    endLatest(); current().holdBottom = true;
     viewport.scrollTop += target.node.getBoundingClientRect().top - viewport.getBoundingClientRect().top - 12;
     state.lastTop = viewport.scrollTop;
     target.node.tabIndex = -1; target.node.focus({preventScroll: true}); savePosition();
@@ -590,13 +831,20 @@
   viewport.addEventListener('scroll', () => {
     const previous = state.lastTop ?? viewport.scrollTop;
     const top = viewport.scrollTop; state.lastTop = top;
-    savePosition(); if (atBottom()) { markRead(current()); updateLatest(); }
+    const chat = current();
+    if (chat?.followLatest && top < previous) { endLatest(); chat.holdBottom = true; }
+    if (chat && atBottom() && !state.newerLoad && !state.latestLoad && nativeAtLatest(chat)) {
+      if (top > previous) chat.holdBottom = false;
+      if (!chat.holdBottom) { markRead(chat); updateLatest(); }
+    }
+    savePosition();
     if (top < previous && top < 100) loadHistory();
   }, {passive: true});
   viewport.addEventListener('wheel', event => {
     if (event.ctrlKey) return;
+    if (event.deltaY < 0 && current()?.followLatest) { endLatest(); current().holdBottom = true; }
     if (event.deltaY < 0 && viewport.scrollTop < 100) loadHistory();
-    else if (event.deltaY > 0 && atBottom()) jumpLatest();
+    else if (event.deltaY > 0 && atBottom()) loadNewer();
   }, {passive: true});
   history.onclick = loadHistory; latest.onclick = jumpLatest; refresh.onclick = state.requestRefresh;
   select.onchange = () => switchConversation(select.value);
@@ -611,8 +859,9 @@
   document.documentElement.append(pageStyle, host); document.documentElement.setAttribute('data-happyu-agent-reading', '');
   for (const [name, value] of Object.entries(theme)) host.style.setProperty('--reader-' + name, value);
   isolate(); document.addEventListener('focusin', guardFocus, true); document.addEventListener('visibilitychange', visibility);
+  document.addEventListener('load', sourceImageEvent, true); document.addEventListener('error', sourceImageEvent, true);
   state.observer.observe(document.documentElement, {subtree: true, childList: true, characterData: true, attributes: true,
-    attributeFilter: ['data-feed-active', 'data-position', 'data-badge-count', 'data-unread-count', 'data-new-message-count', 'aria-hidden', 'hidden', 'src', 'data-src', 'class', 'inert']});
+    attributeFilter: ['data-feed-active', 'data-position', 'data-badge-count', 'data-unread-count', 'data-new-message-count', 'aria-hidden', 'hidden', 'src', 'srcset', 'data-src', 'data-origin-file', 'class', 'inert']});
   state.refresh(); select.focus({preventScroll: true});
   return true;
 })
